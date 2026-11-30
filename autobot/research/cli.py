@@ -1,4 +1,4 @@
-"""`autobot research fetch | run | lessons`."""
+"""The `autobot research fetch | run | lessons` commands."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ RESEARCH_DIR = Path("data") / "research"
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    """Add the `autobot research fetch | run | lessons` commands."""
     r = sub.add_parser("research", help="strategy lab: backtest candidates and log why they fail")
     rs = r.add_subparsers(dest="research_cmd", required=True)
     f = rs.add_parser("fetch", help="download OKX candles (public, no key)")
@@ -27,6 +28,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-ar
 
 
 def csv_path(s: Settings, bar: str) -> Path:
+    """Where downloaded price history is saved, e.g. data/research/okx-ETH-USDT-1H.csv."""
     return RESEARCH_DIR / f"okx-{s.okx_inst_id}-{bar}.csv"
 
 
@@ -37,6 +39,7 @@ def cost_rate(s: Settings) -> float:
 
 
 def main(s: Settings, args: argparse.Namespace) -> int:
+    """Run one research command: download history, test the strategies, or show the lessons."""
     log_path = RESEARCH_DIR / "runs.sqlite3"
     if args.research_cmd == "fetch":
         try:
@@ -83,6 +86,7 @@ def main(s: Settings, args: argparse.Namespace) -> int:
 
 
 def report_lessons_only(log: RunLog) -> str:
+    """Short text summary of what all past runs taught (passes and failure reasons)."""
     lessons = log.lessons()
     if not lessons:
         return "No runs logged yet. Run `autobot research fetch` then `autobot research run`."

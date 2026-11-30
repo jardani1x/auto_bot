@@ -1,7 +1,7 @@
-"""Brokers turn an approved Order into a Fill.
+"""The "broker" is whoever carries out an approved order.
 
-PaperBroker simulates the fill. LiveBroker is a stub that documents the intended design and
-refuses to run, so nothing in this codebase can move real funds.
+PaperBroker only pretends: it works out the price and fees and records the result. No money moves.
+LiveBroker is an empty placeholder that refuses to run, so this code cannot place real orders.
 """
 
 from __future__ import annotations
@@ -15,10 +15,13 @@ from .risk import Order
 
 
 class Broker(ABC):
+    """Anything that can carry out an approved order. Today only the paper (pretend) broker exists."""
+
     mode: str
 
     @abstractmethod
-    def execute(self, order: Order, mid: Decimal) -> Fill: ...
+    def execute(self, order: Order, mid: Decimal) -> Fill:
+        """Carry out `order` around the current mid price and return what happened (a Fill)."""
 
 
 class PaperBroker(Broker):
@@ -27,9 +30,11 @@ class PaperBroker(Broker):
     mode = "paper"
 
     def __init__(self, settings: Settings) -> None:
+        """Remember the settings (fees, slippage) used to price pretend trades."""
         self.s = settings
 
     def execute(self, order: Order, mid: Decimal) -> Fill:
+        """Pretend to trade: buy a little above the mid price, sell a little below, and charge fees."""
         if mid <= 0:
             raise ValueError("mid price must be positive")
         if order.side is Side.BUY:
@@ -55,7 +60,9 @@ class LiveBroker(Broker):  # pragma: no cover - intentionally unusable
     mode = "live"
 
     def __init__(self, *_: object, **__: object) -> None:
+        """Always refuses to start: real trading is switched off in this version on purpose."""
         raise NotImplementedError("Live trading is not implemented. This build is paper-only.")
 
     def execute(self, order: Order, mid: Decimal) -> Fill:
+        """Never used. Real trading is not built yet."""
         raise NotImplementedError

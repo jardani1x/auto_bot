@@ -26,6 +26,7 @@ Signal = Callable[[list[float], dict[str, Any]], list[float]]
 
 
 def _prefix(xs: list[float]) -> list[float]:
+    """Running totals: [1, 2, 3] becomes [0, 1, 3, 6]. Makes moving averages fast to compute."""
     p = [0.0]
     for x in xs:
         p.append(p[-1] + x)
@@ -33,11 +34,13 @@ def _prefix(xs: list[float]) -> list[float]:
 
 
 def rolling_mean(xs: list[float], n: int) -> list[float | None]:
+    """Moving average over the last `n` prices (None until there are `n` prices)."""
     p = _prefix(xs)
     return [None if i + 1 < n else (p[i + 1] - p[i + 1 - n]) / n for i in range(len(xs))]
 
 
 def rolling_std(xs: list[float], n: int) -> list[float | None]:
+    """How much prices wobbled over the last `n` bars (standard deviation)."""
     p = _prefix(xs)
     p2 = _prefix([x * x for x in xs])
     out: list[float | None] = []
@@ -52,19 +55,23 @@ def rolling_std(xs: list[float], n: int) -> list[float | None]:
 
 
 def log_returns(closes: list[float]) -> list[float]:
+    """Bar-to-bar price changes in 'log' form, which add up neatly over time."""
     return [0.0] + [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
 
 
 def buy_and_hold(closes: list[float], _: dict[str, Any]) -> list[float]:
+    """The benchmark: always fully invested. Every other strategy must beat this."""
     return [1.0] * len(closes)
 
 
 def sma_cross(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Hold when the short moving average is above the long one (a simple trend signal)."""
     fast, slow = rolling_mean(closes, p["fast"]), rolling_mean(closes, p["slow"])
     return [1.0 if f is not None and s is not None and f > s else 0.0 for f, s in zip(fast, slow)]
 
 
 def tsmom(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Momentum: hold if the price is higher than it was `lookback` bars ago."""
     n = p["lookback"]
     return [1.0 if i >= n and closes[i] > closes[i - n] else 0.0 for i in range(len(closes))]
 
@@ -121,6 +128,8 @@ def mean_reversion(closes: list[float], p: dict[str, Any]) -> list[float]:
 
 @dataclass(frozen=True)
 class Family:
+    """One type of strategy plus the settings to try for it."""
+
     name: str
     signal: Signal
     grid: dict[str, list[Any]]
@@ -128,6 +137,7 @@ class Family:
     benchmark: bool = False
 
     def configs(self, bars_per_year: float) -> list[dict[str, Any]]:
+        """Every combination of settings to try, e.g. fast=5 slow=50, fast=5 slow=100, ..."""
         keys = list(self.grid)
         out = []
         for values in product(*(self.grid[k] for k in keys)):
@@ -157,6 +167,7 @@ FAMILIES: list[Family] = [
 
 
 def family(name: str) -> Family:
+    """Look up a strategy type by name, e.g. family('tsmom')."""
     for f in FAMILIES:
         if f.name == name:
             return f

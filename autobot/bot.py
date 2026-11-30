@@ -1,4 +1,9 @@
-"""The trading loop: price -> strategy -> risk -> paper broker -> database."""
+"""The trading loop. Every POLL_SECONDS it does one round:
+
+    get a price -> ask the strategy -> check risk limits -> paper trade -> save everything
+
+To change WHAT it trades, see strategy.py. To change HOW MUCH, see the limits in your .env file.
+"""
 
 from __future__ import annotations
 
@@ -23,12 +28,16 @@ log = logging.getLogger("autobot")
 
 @dataclass
 class StepResult:
+    """What happened in one loop step: the price we got (if any), a short note, and whether we traded."""
+
     tick: PriceTick | None
     note: str
     traded: bool = False
 
 
 class Bot:
+    """The trading loop. Each step: get a price, ask the strategy, check the risk limits, paper-trade, save."""
+
     def __init__(
         self,
         settings: Settings,
@@ -38,6 +47,11 @@ class Bot:
         strategy: SmaCrossStrategy | None = None,
         risk: RiskManager | None = None,
     ) -> None:
+        """Set up the bot and pick up where it left off.
+
+        Rebuilds your paper balance from the saved trades and reloads recent prices so a restart
+        does not lose anything.
+        """
         self.s = settings
         self.feed = feed
         self.db = db
@@ -66,6 +80,7 @@ class Bot:
         self._rejected: list[Decimal] = []  # consecutive ticks refused by the jump guard
 
     def day_pnl(self, now: datetime, mark: Decimal) -> Decimal:
+        """Profit or loss since midnight UTC (8 am Singapore time), in US dollars."""
         midnight = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         start_equity = self.db.equity_at_or_before(iso(midnight))
         if start_equity is None:
@@ -76,6 +91,7 @@ class Bot:
     JUMP_GUARD_WINDOW = timedelta(minutes=15)
 
     def _within_jump(self, a: Decimal, b: Decimal) -> bool:
+        """True if price `a` is within MAX_PRICE_JUMP_PCT percent of price `b`."""
         return abs(a - b) / b * 100 <= self.s.max_price_jump_pct
 
     def _sane(self, price: Decimal, ts: datetime) -> bool:
@@ -98,6 +114,10 @@ class Bot:
         return False
 
     def step(self) -> StepResult:
+        """Do one round: price -> strategy -> risk check -> paper trade -> save to the database.
+
+        It never crashes on a bad price: errors are written to the Events table and the step is skipped.
+        """
         try:
             tick = self.feed.latest()
         except PriceFeedError as exc:
@@ -138,6 +158,10 @@ class Bot:
         return StepResult(tick, msg, traded=True)
 
     def run(self, stop: threading.Event, max_steps: int | None = None) -> None:
+        """Repeat `step()` every POLL_SECONDS until stopped.
+
+        If prices keep failing, it waits longer between tries (up to 5 minutes) instead of hammering the server.
+        """
         steps = 0
         while not stop.is_set():
             try:

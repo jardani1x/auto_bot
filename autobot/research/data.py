@@ -1,4 +1,4 @@
-"""Price history: OKX public candles, cached as CSV. No API key."""
+"""Price history for the lab: download hourly candles from OKX (public, no key) and save them as CSV."""
 
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ BAR_SECONDS = {"15m": 900, "1H": 3600, "4H": 14400, "1D": 86400}
 
 @dataclass(frozen=True)
 class Candle:
+    """One bar of price history: the open, high, low and close price for one hour (or other period)."""
+
     ts: int  # open time, ms since epoch (UTC)
     open: float
     high: float
@@ -25,7 +27,7 @@ class Candle:
 
 
 class DataError(RuntimeError):
-    pass
+    """Something went wrong getting or reading price history."""
 
 
 def parse_okx_candles(payload: Any) -> list[Candle]:
@@ -58,6 +60,10 @@ def clean(candles: list[Candle]) -> list[Candle]:
 def fetch_okx_candles(
     base_url: str, inst_id: str, bar: str = "1H", days: int = 365, timeout: float = 15.0, pause: float = 0.15
 ) -> list[Candle]:
+    """Download `days` of price history from OKX, 100 bars per request, oldest first.
+
+    Uses OKX's public API, so no key is needed. Waits a little between requests to be polite.
+    """
     if bar not in BAR_SECONDS:
         raise DataError(f"bar must be one of {', '.join(BAR_SECONDS)}")
     want_from = int(time.time() * 1000) - days * 86_400_000
@@ -86,6 +92,7 @@ def fetch_okx_candles(
 
 
 def save_csv(candles: list[Candle], path: Path) -> None:
+    """Save candles to a CSV file you can open in Excel."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
@@ -95,6 +102,7 @@ def save_csv(candles: list[Candle], path: Path) -> None:
 
 
 def load_csv(path: Path) -> list[Candle]:
+    """Read candles back from a CSV file made by save_csv (sorted, duplicates removed)."""
     if not path.is_file():
         raise DataError(f"{path} not found. Run `autobot research fetch` first.")
     with path.open(newline="", encoding="utf-8") as f:

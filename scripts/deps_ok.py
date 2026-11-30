@@ -1,8 +1,7 @@
-"""Used by start.bat / start.sh, run with the .venv's Python.
+"""Helper for start.bat / start.sh: are all the libraries installed and up to date?
 
-Exit 0 if the virtual environment has every library autobot needs AND pyproject.toml has not
-changed since the last install. Otherwise print why and exit 1, so the launcher reinstalls.
-`--write` records the current pyproject.toml fingerprint after a successful install.
+Exits with 0 if yes, 1 if something is missing or the library list (pyproject.toml) changed,
+so the launcher knows to run the installer. `--write` records that an install just finished.
 """
 
 from __future__ import annotations
@@ -16,10 +15,12 @@ STAMP = Path(sys.prefix) / "autobot-deps.sha256"
 
 
 def fingerprint() -> str:
+    """A fingerprint of pyproject.toml: if it changes, the library list changed and we reinstall."""
     return hashlib.sha256((ROOT / "pyproject.toml").read_bytes()).hexdigest()
 
 
 def main() -> int:
+    """Exit 0 if every library is installed and up to date, otherwise 1 (so the launcher installs them)."""
     if sys.prefix == sys.base_prefix:
         print("not running inside a virtual environment")
         return 1

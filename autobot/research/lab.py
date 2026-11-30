@@ -32,6 +32,8 @@ N01 = NormalDist()
 
 @dataclass(frozen=True)
 class Criteria:
+    """The pass rules. A strategy must meet all of them on data it was not tuned on."""
+
     min_trades: int = 10
     max_drawdown: float = -0.35
     min_deflated_sharpe: float = 0.95
@@ -53,6 +55,8 @@ REASONS = {
 
 @dataclass
 class FamilyResult:
+    """The verdict for one strategy type: pass or fail, why, and its numbers."""
+
     family: str
     idea: str
     verdict: str  # pass | fail | benchmark
@@ -66,17 +70,21 @@ class FamilyResult:
     skipped: bool = False
 
     def reason_text(self) -> list[str]:
+        """The failure reasons in plain English."""
         return [REASONS[r] for r in self.reasons]
 
 
 @dataclass
 class LabResult:
+    """All verdicts from one lab run."""
+
     data_id: str
     oos_start_ts: int
     results: list[FamilyResult] = field(default_factory=list)
 
     @property
     def passed(self) -> list[FamilyResult]:
+        """Strategies that passed, best first (by Sharpe on unseen data)."""
         return sorted((r for r in self.results if r.verdict == "pass"), key=lambda r: -r.oos.sharpe)
 
 
@@ -108,6 +116,7 @@ def deflated_sharpe(m: Metrics, n_trials: int) -> float:
 
 
 def fold_bounds(n: int, c: Criteria) -> list[tuple[int, int]]:
+    """Split the history into test windows: the first half is for tuning, the rest into `folds` windows."""
     first = int(n * c.train_frac)
     size = (n - first) // c.folds
     if first < 50 or size < 20:
@@ -125,6 +134,11 @@ def evaluate(
     criteria: Criteria | None = None,
     families: list[Family] | None = None,
 ) -> LabResult:
+    """Judge every strategy type on unseen data and give each a pass/fail with reasons.
+
+    Steps: try all settings, pick the best using only earlier data, test on the next window,
+    repeat for each window, then apply the pass rules in Criteria.
+    """
     c = criteria or Criteria()
     fams = families or FAMILIES
     n = len(closes)
@@ -214,6 +228,7 @@ CREATE TABLE IF NOT EXISTS runs (
 
 
 def config_hash(f: Family, criteria: Criteria, cost_rate: float) -> str:
+    """A short fingerprint of how a strategy was tested, so identical repeat runs can be skipped."""
     blob = json.dumps(
         {"v": LAB_VERSION, "grid": f.grid, "criteria": asdict(criteria), "cost": round(cost_rate, 8)}, sort_keys=True
     )
@@ -221,7 +236,10 @@ def config_hash(f: Family, criteria: Criteria, cost_rate: float) -> str:
 
 
 class RunLog:
+    """The lab's memory: every run, pass or fail, saved in data/research/runs.sqlite3."""
+
     def __init__(self, path: Path | str) -> None:
+        """Open (or create) the run log file."""
         p = Path(path)
         if str(p) != ":memory:":
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -230,15 +248,18 @@ class RunLog:
         self.conn.executescript(SCHEMA)
 
     def close(self) -> None:
+        """Close the run log file."""
         self.conn.close()
 
     def seen(self, data_id: str, family: str, chash: str) -> bool:
+        """True if this exact test was already run on this exact data."""
         row = self.conn.execute(
             "SELECT 1 FROM runs WHERE data_id=? AND family=? AND config_hash=?", (data_id, family, chash)
         ).fetchone()
         return row is not None
 
     def record(self, r: FamilyResult, data_id: str, chash: str) -> None:
+        """Save one strategy's verdict and numbers."""
         self.conn.execute(
             "INSERT OR REPLACE INTO runs (ts, data_id, family, config_hash, verdict, reasons, chosen_params, "
             "is_sharpe, oos_sharpe, oos_return, oos_gross_return, oos_max_drawdown, oos_trades, hold_sharpe, "
@@ -266,6 +287,7 @@ class RunLog:
         self.conn.commit()
 
     def rows(self) -> list[dict[str, Any]]:
+        """Every saved run, oldest first."""
         return [dict(r) for r in self.conn.execute("SELECT * FROM runs ORDER BY id")]
 
     def lessons(self) -> dict[str, dict[str, Any]]:
@@ -308,6 +330,7 @@ def run_and_log(
 
 
 def report(result: LabResult, lessons: dict[str, dict[str, Any]], cost_rate: float) -> str:
+    """Write the human-readable report (Markdown) with the recommendation, a results table and lessons."""
     lines = ["# Strategy lab report", ""]
     lines.append(f"Data: `{result.data_id}`. Costs per trade side: {cost_rate * 100:.3f}% (fee + slippage).")
     lines.append("All numbers below are on data each strategy was NOT tuned on (walk-forward).")

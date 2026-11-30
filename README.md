@@ -10,6 +10,27 @@ refused at startup, and a test fails if signing code appears in the package.
 
 ![dashboard](docs/dashboard.png)
 
+**New to the code?** Read [docs/BEGINNERS_GUIDE.md](docs/BEGINNERS_GUIDE.md): which file does what,
+safe ways to change things, and a glossary. Every function has a plain-English comment, and a test
+fails if one is missing.
+
+## Raspberry Pi
+
+Use a Pi 4 or 5 with the 64-bit Raspberry Pi OS, then:
+
+```bash
+git clone https://github.com/jardani1x/auto_bot.git
+cd auto_bot
+./start.sh            # installs what is missing, then starts the dashboard and the bot
+```
+
+The dashboard only answers on the Pi itself (it has no password and controls the kill switch).
+To see it from your laptop, run this on the laptop, then open http://127.0.0.1:8000:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 pi@raspberrypi.local
+```
+
 ## One-click start
 
 | System | How |

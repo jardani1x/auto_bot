@@ -1,7 +1,7 @@
-"""Settings, loaded from environment variables (and an optional .env file).
+"""All settings, read from your .env file. Each one has a safe default, so .env is optional.
 
-Every setting has a safe paper-trading default, so the bot runs with no .env at all.
-There is deliberately no setting for a private key: this version never signs anything.
+To change a setting, edit .env (copy .env.example first), not this file.
+There is no setting for a private key on purpose: this version never signs anything.
 """
 
 from __future__ import annotations
@@ -33,6 +33,10 @@ class ConfigError(ValueError):
 
 
 def _dec(env: dict[str, str], key: str, default: str, *, minimum: str | None = "0") -> Decimal:
+    """Read a number setting (like MAX_TRADE_USD) from the .env values, or use the default.
+
+    Stops with a clear message if the value is not a number or is below `minimum`.
+    """
     raw = env.get(key, default).strip()
     try:
         value = Decimal(raw)
@@ -46,6 +50,7 @@ def _dec(env: dict[str, str], key: str, default: str, *, minimum: str | None = "
 
 
 def _int(env: dict[str, str], key: str, default: int, *, minimum: int = 1) -> int:
+    """Read a whole-number setting (like POLL_SECONDS) from the .env values, or use the default."""
     raw = env.get(key, str(default)).strip()
     try:
         value = int(raw)
@@ -57,6 +62,7 @@ def _int(env: dict[str, str], key: str, default: int, *, minimum: int = 1) -> in
 
 
 def _addr(env: dict[str, str], key: str, default: str) -> str:
+    """Read a blockchain address setting and check it looks like a real 0x... address."""
     raw = env.get(key, default).strip()
     if not is_address(raw):
         raise ConfigError(f"{key} is not a valid address: {raw!r}")
@@ -66,6 +72,11 @@ def _addr(env: dict[str, str], key: str, default: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     # Where prices come from: "base_dex" (Uniswap V3 pool on Base) or "okx" (OKX public spot ticker)
+    """Every setting the bot uses, with safe defaults. Change them in your .env file, not here.
+
+    The checks in __post_init__ stop the bot early if a setting does not make sense.
+    """
+
     feed: str = "base_dex"
 
     # OKX (public market data only; no API key is used or accepted in this version)
@@ -108,6 +119,7 @@ class Settings:
     dashboard_port: int = 8000
 
     def __post_init__(self) -> None:
+        """Check the settings make sense together (for example: one trade can't be bigger than the max position)."""
         if self.sma_fast >= self.sma_slow:
             raise ConfigError("SMA_FAST must be smaller than SMA_SLOW")
         if self.max_trade_usd <= 0 or self.max_position_usd <= 0:
@@ -142,10 +154,12 @@ class Settings:
 
     @property
     def slippage_rate(self) -> Decimal:
+        """SLIPPAGE_BPS as a fraction. 1 basis point (bps) = 0.01%, so 10 bps = 0.001."""
         return self.slippage_bps / Decimal(10_000)
 
     @property
     def pool_fee_rate(self) -> Decimal:
+        """The Uniswap pool fee as a fraction: 500 means 0.05%, which is 0.0005."""
         return Decimal(self.expected_pool_fee) / Decimal(1_000_000)
 
     @property
@@ -160,14 +174,17 @@ class Settings:
 
     @property
     def base_symbol(self) -> str:
+        """Name of the coin we buy and sell, e.g. ETH or WETH."""
         return self.okx_inst_id.split("-")[0] if self.feed == "okx" else "WETH"
 
     @property
     def quote_symbol(self) -> str:
+        """Name of the coin we count money in, e.g. USDT or USDC (treated as 1 US dollar)."""
         return self.okx_inst_id.split("-")[1] if self.feed == "okx" else "USDC"
 
     @property
     def market_label(self) -> str:
+        """A readable name for the market, shown at the top of the dashboard."""
         if self.feed == "okx":
             return f"{self.okx_inst_id} (OKX spot, prices only)"
         return "WETH/USDC (Uniswap V3 0.05%, Base)"

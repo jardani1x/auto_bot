@@ -1,6 +1,8 @@
-"""Strategy: decides a target (long or flat). Sizing and limits live elsewhere.
+"""The bot's live strategy: decides whether we want to hold coins (LONG) or just cash (FLAT).
 
-The SMA crossover here is a placeholder to exercise the plumbing. It is not expected to make money.
+How much to buy or sell is NOT decided here; risk.py does that, within your limits.
+The moving-average crossover below is a simple placeholder, not a money-maker. Use the strategy lab
+(autobot/research) to test ideas before changing this.
 """
 
 from __future__ import annotations
@@ -12,6 +14,8 @@ from enum import Enum
 
 
 class Target(str, Enum):
+    """What the strategy wants: LONG (hold coins) or FLAT (hold only cash)."""
+
     LONG = "long"
     FLAT = "flat"
 
@@ -22,6 +26,7 @@ class SmaCrossStrategy:
     name = "sma_cross"
 
     def __init__(self, fast: int, slow: int) -> None:
+        """Set the two moving-average lengths, e.g. fast=5 and slow=20 prices."""
         if not 1 <= fast < slow:
             raise ValueError("need 1 <= fast < slow")
         self.fast = fast
@@ -29,11 +34,13 @@ class SmaCrossStrategy:
         self._prices: deque[Decimal] = deque(maxlen=slow)
 
     def warm_up(self, prices: Iterable[Decimal]) -> None:
+        """Feed in saved prices after a restart so the averages are ready straight away."""
         for p in prices:
             self._prices.append(p)
 
     @property
     def ready(self) -> bool:
+        """True once there are enough prices to compute the slow average."""
         return len(self._prices) >= self.slow
 
     def update(self, price: Decimal) -> Target | None:

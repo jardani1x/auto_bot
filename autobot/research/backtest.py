@@ -1,5 +1,7 @@
-"""Bar-by-bar backtest with trading costs. Pure Python, no look-ahead by construction:
-the position held from bar i to bar i+1 is exposure[i], decided with closes up to bar i."""
+"""Backtesting = replaying past prices to see how a strategy would have done, including fees.
+
+It cannot cheat by peeking ahead: the decision made at one hour is applied to the NEXT hour's price move.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +11,12 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Metrics:
+    """Scorecard for one backtest.
+
+    Sharpe = average return divided by how bumpy it was (higher is better; above 1 is good).
+    Max drawdown = worst fall from a high point, e.g. -0.25 means it lost 25% from its peak.
+    """
+
     total_return: float  # compounded, net of costs
     gross_return: float  # compounded, before costs
     sharpe: float  # annualised, net
@@ -55,6 +63,10 @@ def strategy_returns(
 
 
 def _moments(xs: list[float]) -> tuple[float, float, float, float]:
+    """Average, spread (standard deviation), skew and kurtosis of a list of returns.
+
+    Skew and kurtosis describe how lopsided and how 'fat-tailed' the returns are.
+    """
     n = len(xs)
     if n < 2:
         return 0.0, 0.0, 0.0, 3.0
@@ -69,6 +81,7 @@ def _moments(xs: list[float]) -> tuple[float, float, float, float]:
 
 
 def compound(rets: list[float]) -> float:
+    """Total growth from a list of returns: 10% then 10% is 21%, not 20%."""
     acc = 1.0
     for x in rets:
         acc *= 1 + x
@@ -76,6 +89,7 @@ def compound(rets: list[float]) -> float:
 
 
 def max_drawdown(rets: list[float]) -> float:
+    """Worst drop from a previous high point, as a negative fraction (e.g. -0.3 = -30%)."""
     peak, acc, worst = 1.0, 1.0, 0.0
     for x in rets:
         acc *= 1 + x
@@ -87,6 +101,7 @@ def max_drawdown(rets: list[float]) -> float:
 def metrics(
     net: list[float], gross: list[float], trades: int, cost_paid: float, exposure: float, bars_per_year: float
 ) -> Metrics:
+    """Build the scorecard (Metrics) from a list of returns and a few counts."""
     mean, sd, skew, kurt = _moments(net)
     spb = mean / sd if sd > 0 else 0.0
     return Metrics(
@@ -112,5 +127,6 @@ def backtest(
     start: int = 0,
     end: int | None = None,
 ) -> Metrics:
+    """Pretend to run a strategy over past prices and return its scorecard."""
     net, gross, trades, cost, exp = strategy_returns(closes, exposure, cost_rate, start, end)
     return metrics(net, gross, trades, cost, exp, bars_per_year)

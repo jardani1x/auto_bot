@@ -80,13 +80,20 @@
 </main>
 <script>
 "use strict";
+// Find an element on the page by its id, e.g. $("killBtn").
 const $ = (id) => document.getElementById(id);
+// Turn text from the server into a number (NaN if empty).
 const num = (s) => (s === null || s === undefined ? NaN : Number(s));
+// Format a number as money with commas, e.g. 1234.5 -> "1,234.50".
 const usd = (s, dp = 2) => { const n = num(s); return Number.isFinite(n) ? n.toLocaleString(undefined, {minimumFractionDigits: dp, maximumFractionDigits: dp}) : "–"; };
+// Like usd(), but adds a "+" in front of positive numbers.
 const signed = (s) => { const n = num(s); return (n > 0 ? "+" : "") + usd(s); };
+// Pick the colour style: green ("pos") for gains, red ("neg") for losses.
 const cls = (s) => (num(s) > 0 ? "pos" : num(s) < 0 ? "neg" : "");
+// Show a UTC time from the server in your own time zone.
 const localTime = (iso) => { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); };
 
+// Make a new page element (like a table cell) holding plain text.
 function el(tag, text, className) {
   const e = document.createElement(tag);
   if (text !== undefined) e.textContent = text;   // textContent only: never innerHTML with data
@@ -96,6 +103,7 @@ function el(tag, text, className) {
 
 let killOn = false;
 
+// Fill in the top of the page: the number cards, banners and kill-switch button.
 function renderSummary(s) {
   $("pxTitle").textContent = `${s.base_symbol} price (${s.quote_symbol})`;
   $("qtyHead").textContent = `Qty ${s.base_symbol}`;
@@ -135,6 +143,7 @@ function renderSummary(s) {
   $("killBanner").textContent = killOn ? `Kill switch is ON. The bot will not trade. Reason: ${s.kill_reason || "–"}` : "";
 }
 
+// Fill a table: one row per item in `rows`, one cell per entry in `cols`.
 function renderTable(id, rows, cols) {
   const body = $(id).querySelector("tbody");
   body.replaceChildren(...rows.map((r) => {
@@ -145,6 +154,7 @@ function renderTable(id, rows, cols) {
   if (!rows.length) { const tr = el("tr"); const td = el("td", "None yet", "l muted"); td.colSpan = cols.length; tr.append(td); body.append(tr); }
 }
 
+// Draw a simple line chart of `values`, with the highest and lowest value labelled.
 function lineChart(svg, values) {
   const W = svg.clientWidth || 300, H = svg.clientHeight || 160, pad = 8, gutter = 64;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
@@ -158,16 +168,19 @@ function lineChart(svg, values) {
   path.setAttribute("stroke", "var(--accent)");
   path.setAttribute("stroke-width", "2");
   svg.append(path);
+  // Write a small number label at the right edge of the chart.
   const label = (y, text) => { const t = document.createElementNS("http://www.w3.org/2000/svg", "text"); t.setAttribute("x", W - 4); t.setAttribute("y", y); t.setAttribute("text-anchor", "end"); t.setAttribute("font-size", "11"); t.setAttribute("fill", "var(--muted)"); t.textContent = text; svg.append(t); };
   label(pad + 4, hi.toFixed(2)); label(H - pad, lo.toFixed(2));
 }
 
+// Ask the server for data at `url` and return it.
 async function getJSON(url) {
   const r = await fetch(url, {cache: "no-store"});
   if (!r.ok) throw new Error(`${url}: ${r.status}`);
   return r.json();
 }
 
+// Fetch everything from the server and redraw the page (runs every 5 seconds).
 async function refresh() {
   try {
     const [s, trades, equity, events] = await Promise.all([
@@ -197,6 +210,7 @@ async function refresh() {
   }
 }
 
+// When the kill-switch button is clicked: flip the switch on the server, then refresh.
 $("killBtn").addEventListener("click", async () => {
   const turningOn = !killOn;
   const reason = turningOn ? "manual stop from dashboard" : "cleared from dashboard";

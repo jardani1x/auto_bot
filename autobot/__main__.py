@@ -32,6 +32,10 @@ from .research import cli as research_cli
 
 
 def make_feed(s: Settings, simulate: bool) -> PriceFeed:
+    """Pick where prices come from: fake demo prices, OKX, or the Uniswap pool on Base.
+
+    The choice comes from FEED in your .env file (or --simulate for demo prices).
+    """
     if simulate:
         return SimulatedFeed()
     if s.feed == "okx":
@@ -47,6 +51,10 @@ def make_feed(s: Settings, simulate: bool) -> PriceFeed:
 
 
 def cmd_run(s: Settings, simulate: bool, steps: int | None) -> int:
+    """`autobot run`: check the price source, then start the trading loop until you press Ctrl+C.
+
+    Returns 0 when it stopped normally, 2 if the market looks wrong, 3 if prices can't be reached.
+    """
     from .bot import Bot
 
     feed = make_feed(s, simulate)
@@ -65,6 +73,7 @@ def cmd_run(s: Settings, simulate: bool, steps: int | None) -> int:
     stop = threading.Event()
 
     def _stop(*_: object) -> None:
+        """Called when you press Ctrl+C: asks the loop to finish its current step and stop."""
         print("\nstopping...")
         stop.set()
 
@@ -80,6 +89,7 @@ def cmd_run(s: Settings, simulate: bool, steps: int | None) -> int:
 
 
 def cmd_dashboard(s: Settings) -> int:
+    """`autobot dashboard`: start the web page at http://127.0.0.1:8000 (stop it with Ctrl+C)."""
     import uvicorn
 
     from .dashboard.app import create_app
@@ -91,6 +101,7 @@ def cmd_dashboard(s: Settings) -> int:
 
 
 def cmd_verify(s: Settings) -> int:
+    """`autobot verify`: check the price source is the right market and print one live price."""
     feed = make_feed(s, simulate=False)
     try:
         print(feed.verify())
@@ -103,6 +114,10 @@ def cmd_verify(s: Settings) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Read the command you typed (run, dashboard, verify, kill, unkill, research) and run it.
+
+    Returns the exit code: 0 means success, anything else means something went wrong.
+    """
     p = argparse.ArgumentParser(
         prog="autobot", description="Paper-trading bot (Base DEX or OKX prices) with a strategy lab."
     )

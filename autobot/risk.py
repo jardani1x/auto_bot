@@ -19,6 +19,8 @@ from .strategy import Target
 
 @dataclass(frozen=True)
 class Order:
+    """A trade the bot wants to make: buy or sell, how much, and why."""
+
     side: Side
     qty: Decimal  # base token
     reason: str
@@ -26,20 +28,27 @@ class Order:
 
 @dataclass(frozen=True)
 class RiskDecision:
+    """The risk manager's answer: an approved order (or None) and a short note explaining why."""
+
     order: Order | None
     note: str  # why we did or did not trade; shown on the dashboard
     trip_kill_switch: bool = False
 
 
 def _round_down(qty: Decimal) -> Decimal:
+    """Round an amount down to 12 decimals so we never try to trade more than we have."""
     return qty.quantize(QTY_STEP, rounding="ROUND_DOWN")
 
 
 class RiskManager:
+    """The safety officer. Every order passes through `decide()` before anything happens."""
+
     def __init__(self, settings: Settings) -> None:
+        """Remember the limits from the settings."""
         self.s = settings
 
     def _est_fee(self, notional: Decimal) -> Decimal:
+        """Estimate the fee for a trade of `notional` dollars."""
         return notional * self.s.trade_fee_rate + self.s.fixed_fee_usd
 
     def decide(
@@ -50,6 +59,10 @@ class RiskManager:
         day_pnl: Decimal,
         kill_switch_on: bool,
     ) -> RiskDecision:
+        """Turn the strategy's wish (be long / be flat) into a safe order, or say no.
+
+        Checks, in order: kill switch, daily loss limit, per-trade cap, max position, enough cash.
+        """
         s = self.s
         if kill_switch_on:
             return RiskDecision(None, "kill switch is on; no trading")

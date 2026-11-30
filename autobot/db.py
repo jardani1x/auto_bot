@@ -1,7 +1,9 @@
-"""SQLite storage shared by the bot (writer) and the dashboard (reader, plus the kill switch).
+"""Saving and loading data. Everything goes into one SQLite file (a database in a single file).
 
-Money is stored as TEXT so Decimals round-trip exactly. Timestamps are ISO-8601 UTC.
-The trades table is the source of truth: the portfolio is rebuilt by replaying it.
+Tables: prices (every price seen), trades (every paper trade), equity (account value over time),
+events (messages shown on the dashboard), state (kill switch and other saved settings).
+Money is stored as text so no rounding creeps in. Times are in UTC.
+The trades table is the source of truth: the balance is always recalculated from it.
 """
 
 from __future__ import annotations
@@ -67,11 +69,18 @@ CREATE TABLE IF NOT EXISTS state (
 
 
 def iso(ts: datetime | None = None) -> str:
+    """Current time (or `ts`) as text like 2026-11-30T14:00:00+00:00, always in UTC."""
     return (ts or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 class Database:
+    """The bot's notebook: a SQLite file (data/....sqlite3) holding prices, trades, values and messages.
+
+    You can open it with any SQLite viewer (e.g. 'DB Browser for SQLite') to look around.
+    """
+
     def __init__(self, path: Path | str) -> None:
+        """Open (or create) the database file and make sure all tables exist."""
         self.path = Path(path)
         if str(self.path) != ":memory:":
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,10 +92,12 @@ class Database:
         self.conn.commit()
 
     def close(self) -> None:
+        """Close the database file."""
         self.conn.close()
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
+        """Group several writes so they all save together, or none do if something fails."""
         try:
             yield self.conn
             self.conn.commit()
@@ -96,10 +107,12 @@ class Database:
 
     # --- state -------------------------------------------------------------
     def get_state(self, key: str, default: str | None = None) -> str | None:
+        """Read one saved setting (like the kill switch) by name; returns `default` if not set."""
         row = self.conn.execute("SELECT value FROM state WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
     def set_state(self, key: str, value: str) -> None:
+        """Save one setting (like the kill switch) by name."""
         with self.tx() as c:
             c.execute(
                 "INSERT INTO state(key, value, updated_ts) VALUES (?, ?, ?) "
@@ -108,9 +121,11 @@ class Database:
             )
 
     def kill_switch_on(self) -> bool:
+        """True if the kill switch is on (the bot must not trade)."""
         return self.get_state("kill_switch", "off") == "on"
 
     def set_kill_switch(self, on: bool, reason: str) -> None:
+        """Turn the kill switch on or off and note the reason in the Events table."""
         self.set_state("kill_switch", "on" if on else "off")
         self.set_state("kill_reason", reason[:500])
         self.log("warn" if on else "info", f"kill switch {'ON' if on else 'off'}: {reason[:500]}")
@@ -125,10 +140,12 @@ class Database:
 
     # --- writes ------------------------------------------------------------
     def log(self, level: str, message: str) -> None:
+        """Add a message to the Events table (shown at the bottom of the dashboard)."""
         with self.tx() as c:
             c.execute("INSERT INTO events(ts, level, message) VALUES (?, ?, ?)", (iso(), level, message[:2000]))
 
     def insert_price(self, ts: datetime, price: Decimal, source: str) -> None:
+        """Save one price we received."""
         with self.tx() as c:
             c.execute("INSERT INTO prices(ts, price, source) VALUES (?, ?, ?)", (iso(ts), str(price), source))
 
@@ -156,11 +173,13 @@ class Database:
             self._insert_equity(c, ts, pf, mark)
 
     def insert_equity(self, ts: datetime, pf: Portfolio, mark: Decimal) -> None:
+        """Save a snapshot of the account value (used for the equity chart)."""
         with self.tx() as c:
             self._insert_equity(c, ts, pf, mark)
 
     @staticmethod
     def _insert_equity(c: sqlite3.Connection, ts: datetime, pf: Portfolio, mark: Decimal) -> None:
+        """Helper that writes one account-value snapshot row."""
         c.execute(
             "INSERT INTO equity(ts, equity, cash, qty, mark) VALUES (?, ?, ?, ?, ?)",
             (iso(ts), str(pf.equity(mark)), str(pf.cash), str(pf.qty), str(mark)),
@@ -168,6 +187,10 @@ class Database:
 
     # --- reads -------------------------------------------------------------
     def replay_portfolio(self, starting_cash: Decimal) -> Portfolio:
+        """Rebuild the paper account by replaying every saved trade from the start.
+
+        This is why the trades table is 'the source of truth': balances are always recalculated from it.
+        """
         pf = Portfolio(starting_cash=starting_cash)
         for r in self.conn.execute("SELECT side, qty, price, mid, fee_usd FROM trades ORDER BY id"):
             pf.apply(
@@ -182,17 +205,21 @@ class Database:
         return pf
 
     def recent_prices(self, limit: int) -> list[sqlite3.Row]:
+        """The last `limit` saved prices, oldest first."""
         rows = self.conn.execute("SELECT ts, price, source FROM prices ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return list(reversed(rows))
 
     def last_price(self) -> sqlite3.Row | None:
+        """The most recent saved price, or None if there are none yet."""
         return self.conn.execute("SELECT ts, price, source FROM prices ORDER BY id DESC LIMIT 1").fetchone()
 
     def equity_at_or_before(self, ts_iso: str) -> Decimal | None:
+        """Account value at a given time (the last snapshot before it), or None."""
         row = self.conn.execute(
             "SELECT equity FROM equity WHERE ts <= ? ORDER BY id DESC LIMIT 1", (ts_iso,)
         ).fetchone()
         return Decimal(row["equity"]) if row else None
 
     def query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        """Run a read-only SQL query and return the rows as dictionaries (used by the dashboard)."""
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
