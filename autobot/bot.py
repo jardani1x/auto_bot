@@ -1,0 +1,151 @@
+"""The trading loop: price -> strategy -> risk -> paper broker -> database."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from .broker import Broker
+from .config import Settings
+from .db import Database, iso
+from .portfolio import Portfolio
+from .prices import PriceFeed, PriceFeedError, PriceTick
+from .risk import RiskManager
+from .strategy import SmaCrossStrategy
+
+log = logging.getLogger("autobot")
+
+
+@dataclass
+class StepResult:
+    tick: PriceTick | None
+    note: str
+    traded: bool = False
+
+
+class Bot:
+    def __init__(
+        self,
+        settings: Settings,
+        feed: PriceFeed,
+        db: Database,
+        broker: Broker,
+        strategy: SmaCrossStrategy | None = None,
+        risk: RiskManager | None = None,
+    ) -> None:
+        self.s = settings
+        self.feed = feed
+        self.db = db
+        self.broker = broker
+        self.strategy = strategy or SmaCrossStrategy(settings.sma_fast, settings.sma_slow)
+        self.risk = risk or RiskManager(settings)
+        self.starting_cash = db.starting_cash(settings.starting_cash_usd)
+        if self.starting_cash != settings.starting_cash_usd:
+            db.log(
+                "warn",
+                f"STARTING_CASH_USD={settings.starting_cash_usd} ignored; this database started with "
+                f"{self.starting_cash}. Use a new DB_PATH to start over.",
+            )
+        self.pf: Portfolio = db.replay_portfolio(self.starting_cash)
+        # Warm the strategy from stored prices of the same source, so a restart does not reset signals.
+        source = feed.source_name
+        warm = [Decimal(r["price"]) for r in db.recent_prices(settings.sma_slow) if r["source"] == source]
+        self.strategy.warm_up(warm)
+        last = db.last_price()
+        self.last_price: Decimal | None = None
+        self.last_price_ts: datetime | None = None
+        if last is not None and last["source"] == source:
+            self.last_price = Decimal(last["price"])
+            self.last_price_ts = datetime.fromisoformat(last["ts"])
+        self.consecutive_errors = 0
+        self._rejected: list[Decimal] = []  # consecutive ticks refused by the jump guard
+
+    def day_pnl(self, now: datetime, mark: Decimal) -> Decimal:
+        midnight = now.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        start_equity = self.db.equity_at_or_before(iso(midnight))
+        if start_equity is None:
+            start_equity = self.starting_cash
+        return self.pf.equity(mark) - start_equity
+
+    JUMP_CONFIRM_TICKS = 3
+    JUMP_GUARD_WINDOW = timedelta(minutes=15)
+
+    def _within_jump(self, a: Decimal, b: Decimal) -> bool:
+        return abs(a - b) / b * 100 <= self.s.max_price_jump_pct
+
+    def _sane(self, price: Decimal, ts: datetime) -> bool:
+        """Guard against a bad tick. A big move is accepted once it repeats for a few ticks,
+        so a real crash or rally cannot lock the bot out forever."""
+        if price <= 0:
+            return False
+        if self.last_price is None or self.last_price_ts is None or ts - self.last_price_ts > self.JUMP_GUARD_WINDOW:
+            return True  # no recent reference price to compare against
+        if self._within_jump(price, self.last_price):
+            self._rejected.clear()
+            return True
+        if self._rejected and not self._within_jump(price, self._rejected[-1]):
+            self._rejected.clear()  # the outliers disagree with each other: keep waiting
+        self._rejected.append(price)
+        if len(self._rejected) >= self.JUMP_CONFIRM_TICKS:
+            self.db.log("warn", f"accepting new price level {price} after {len(self._rejected)} confirming ticks")
+            self._rejected.clear()
+            return True
+        return False
+
+    def step(self) -> StepResult:
+        try:
+            tick = self.feed.latest()
+        except PriceFeedError as exc:
+            self.consecutive_errors += 1
+            msg = f"price feed error ({self.consecutive_errors} in a row): {exc}"
+            log.warning(msg)
+            self.db.log("error", msg)
+            return StepResult(None, msg)
+        self.consecutive_errors = 0
+
+        if not self._sane(tick.price, tick.ts):
+            msg = f"ignored price {tick.price}: moved more than {self.s.max_price_jump_pct}% from {self.last_price}"
+            log.warning(msg)
+            self.db.log("warn", msg)
+            return StepResult(tick, msg)
+
+        self.last_price, self.last_price_ts = tick.price, tick.ts
+        self.db.insert_price(tick.ts, tick.price, tick.source)
+        target = self.strategy.update(tick.price)
+        kill = self.db.kill_switch_on()
+        decision = self.risk.decide(target, self.pf, tick.price, self.day_pnl(tick.ts, tick.price), kill)
+
+        if decision.trip_kill_switch:
+            self.db.set_kill_switch(True, decision.note)
+
+        if decision.order is None:
+            self.db.insert_equity(tick.ts, self.pf, tick.price)
+            return StepResult(tick, decision.note)
+
+        fill = self.broker.execute(decision.order, tick.price)
+        realized = self.pf.apply(fill)  # raises before anything is written if the fill is impossible
+        self.db.record_trade_and_equity(
+            tick.ts, fill, realized, decision.order.reason, tick.source, self.pf, tick.price
+        )
+        msg = f"PAPER {fill.side.value} {fill.qty:.6f} @ {fill.price:.2f} (fee {fill.fee_usd:.4f})"
+        return StepResult(tick, msg, traded=True)
+
+    def run(self, stop: threading.Event, max_steps: int | None = None) -> None:
+        steps = 0
+        while not stop.is_set():
+            try:
+                result = self.step()
+                if result.tick is not None:
+                    log.info("price %.4f | %s", result.tick.price, result.note)
+            except Exception as exc:  # keep the loop alive, but record everything
+                log.exception("unexpected error in step")
+                self.db.log("error", f"unexpected error: {exc!r}")
+            steps += 1
+            if max_steps is not None and steps >= max_steps:
+                break
+            # Back off on repeated feed errors, capped at 5 minutes.
+            backoff = min(2**self.consecutive_errors, 10) if self.consecutive_errors else 1
+            stop.wait(min(self.s.poll_seconds * backoff, 300))

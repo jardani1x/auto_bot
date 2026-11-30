@@ -1,1 +1,91 @@
 # auto_bot
+
+A **paper-trading** crypto bot plus a local web dashboard. It reads live prices from the
+Uniswap V3 WETH/USDC 0.05% pool on **Base**, decides trades with a simple strategy, runs every
+trade through risk limits, and records the trades it *would* make in a local SQLite database.
+
+**It never signs or sends a transaction.** There is no setting for a private key, the RPC client
+only allows read methods (`eth_call`, `eth_chainId`, `eth_blockNumber`), `TRADING_MODE=live` is
+refused at startup, and a test fails if signing code appears in the package.
+
+![dashboard](docs/dashboard.png)
+
+## Quick start
+
+Needs Python 3.10 or newer.
+
+```bash
+python -m venv .venv
+# Windows:  .venv\Scripts\activate      macOS/Linux:  source .venv/bin/activate
+pip install -r requirements.txt
+
+python -m autobot verify          # checks the RPC, the pool's tokens and fee, prints one live price
+python -m autobot run             # starts the paper bot (Ctrl+C to stop)
+python -m autobot dashboard       # in a second terminal, then open http://127.0.0.1:8000
+```
+
+No network or just want to see it move? `python -m autobot run --simulate` uses an offline
+random-walk feed. The dashboard shows a "simulated" banner whenever that is the price source.
+Simulated and live runs should use different `DB_PATH`s so their histories don't mix.
+
+To change settings, copy `.env.example` to `.env` and edit it. `.env` is git-ignored.
+
+## How it works
+
+```
+price feed ──► strategy ──► risk manager ──► paper broker ──► SQLite ◄── dashboard
+(slot0 read)   (long/flat)   (caps, kill)     (simulated fill)  (trades, equity, events)
+```
+
+| Module | Job |
+| --- | --- |
+| `autobot/prices.py` | Reads `slot0` from the pool and converts `sqrtPriceX96` to USDC per WETH with exact fractions. On startup checks the chain id, the pool's `token0`/`token1`/`fee` and the token decimals, and refuses to run on any mismatch. |
+| `autobot/strategy.py` | SMA crossover: long when the fast average is above the slow one, flat otherwise. **A placeholder to exercise the plumbing, not a strategy expected to make money.** |
+| `autobot/risk.py` | Sizes orders and enforces the limits below. |
+| `autobot/broker.py` | `PaperBroker` fills at mid ± slippage, charges the pool fee and a gas estimate. `LiveBroker` is a stub that raises, with design notes. |
+| `autobot/portfolio.py` | Cash, position, average entry, realized and unrealized P&L, fees. |
+| `autobot/db.py` | SQLite (WAL). The trades table is the source of truth; the portfolio is rebuilt by replaying it, so a restart loses nothing. |
+| `autobot/dashboard/` | FastAPI app and a single HTML page, refreshes every 5 seconds. |
+
+### Risk limits (built to carry over to a real bot wallet later)
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `MAX_TRADE_USD` | 50 | Largest single trade. Bigger moves are split across ticks. |
+| `MAX_POSITION_USD` | 300 | Largest WETH position, at the current price. |
+| `TARGET_POSITION_USD` | 200 | How much the strategy holds when long. |
+| `DAILY_LOSS_LIMIT_USD` | 50 | When today's P&L (UTC day) hits this, the kill switch trips and stays on until a human clears it. |
+| `MAX_PRICE_JUMP_PCT` | 10 | A tick that moves more than this is ignored. If 3 ticks in a row agree on the new level it is accepted, so a real crash cannot lock the bot out. |
+| Kill switch | off | Button on the dashboard, or `python -m autobot kill "reason"` / `python -m autobot unkill`. Blocks all trading. |
+
+### Fill model and its guesses
+
+A paper fill is `mid × (1 ± SLIPPAGE_BPS)`, plus the pool fee (0.05% of notional) and `GAS_COST_USD`
+per trade. `SLIPPAGE_BPS=10` and `GAS_COST_USD=0.02` are **guesses**; for $50 trades on this pool real
+price impact is likely smaller than 10 bps, so paper results are probably slightly pessimistic.
+Mid price comes from `slot0`, which a large swap in the same block can move; that is fine for paper
+trading but a live version should quote with Uniswap's QuoterV2 instead.
+
+## Dashboard security
+
+The dashboard has no login, so it only binds to `127.0.0.1` (other values are refused). It also
+rejects requests whose `Host` is not `127.0.0.1`/`localhost` (blocks DNS-rebinding) and refuses
+cross-origin POSTs, so a web page you visit cannot flip the kill switch.
+
+## Before any real trading (not implemented)
+
+See the `LiveBroker` docstring in `autobot/broker.py`. In short: a **separate bot wallet** holding
+only what you can afford to lose (never your main MetaMask), its key in an encrypted keystore
+(never in git or a plain `.env`), every order still through `RiskManager`, quotes from QuoterV2
+with `amountOutMinimum` set, token approvals limited to the per-trade cap, and on-chain fills
+recorded instead of quotes.
+
+**This repo is public.** Never commit `.env`, keystores, seed phrases or RPC URLs that contain API keys.
+
+## Tests
+
+```bash
+pytest
+```
+
+The tests use fake RPC responses (ABI-encoded like a real node), so they run offline.

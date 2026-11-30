@@ -1,0 +1,169 @@
+"""Settings, loaded from environment variables (and an optional .env file).
+
+Every setting has a safe paper-trading default, so the bot runs with no .env at all.
+There is deliberately no setting for a private key: this version never signs anything.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from eth_utils import is_address, to_checksum_address
+
+# Uniswap V3 WETH/USDC 0.05% pool on Base and its tokens.
+# Sourced from dexscreener.com/base/0xd0b5... and tradingstrategy.ai (eth-usdc-fee-5), 2026-11-30.
+# The bot also re-checks token0/token1/fee on-chain at startup and refuses to run on a mismatch.
+BASE_MAINNET_RPC = "https://mainnet.base.org"
+BASE_CHAIN_ID = 8453
+WETH_USDC_005_POOL = "0xd0b53D9277642d899DF5C87A3966A349A798F224"
+WETH_BASE = "0x4200000000000000000000000000000000000006"
+USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+
+
+class ConfigError(ValueError):
+    """Raised when a setting is missing, malformed or unsafe."""
+
+
+def _dec(env: dict[str, str], key: str, default: str, *, minimum: str | None = "0") -> Decimal:
+    raw = env.get(key, default).strip()
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise ConfigError(f"{key} must be a number, got {raw!r}") from exc
+    if not value.is_finite():
+        raise ConfigError(f"{key} must be finite, got {raw!r}")
+    if minimum is not None and value < Decimal(minimum):
+        raise ConfigError(f"{key} must be >= {minimum}, got {raw}")
+    return value
+
+
+def _int(env: dict[str, str], key: str, default: int, *, minimum: int = 1) -> int:
+    raw = env.get(key, str(default)).strip()
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{key} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ConfigError(f"{key} must be >= {minimum}, got {value}")
+    return value
+
+
+def _addr(env: dict[str, str], key: str, default: str) -> str:
+    raw = env.get(key, default).strip()
+    if not is_address(raw):
+        raise ConfigError(f"{key} is not a valid address: {raw!r}")
+    return to_checksum_address(raw)
+
+
+@dataclass(frozen=True)
+class Settings:
+    # Chain and market
+    rpc_url: str = BASE_MAINNET_RPC
+    chain_id: int = BASE_CHAIN_ID
+    pool_address: str = WETH_USDC_005_POOL
+    base_token: str = WETH_BASE  # the asset we buy and sell
+    quote_token: str = USDC_BASE  # the asset we count money in (treated as 1 USD)
+    expected_pool_fee: int = 500  # Uniswap fee units: 500 = 0.05%
+
+    # Loop
+    poll_seconds: int = 30
+    rpc_timeout_seconds: int = 10
+
+    # Paper account
+    starting_cash_usd: Decimal = Decimal(1000)
+    slippage_bps: Decimal = Decimal(10)  # [Guess] extra cost on top of the pool fee
+    gas_cost_usd: Decimal = Decimal("0.02")  # [Guess] typical Base swap cost; check basescan
+
+    # Risk limits (designed to carry over to a real bot wallet later)
+    max_trade_usd: Decimal = Decimal(50)
+    max_position_usd: Decimal = Decimal(300)
+    daily_loss_limit_usd: Decimal = Decimal(50)
+    min_trade_usd: Decimal = Decimal(5)
+    max_price_jump_pct: Decimal = Decimal(10)  # ignore a tick that moves more than this
+
+    # Strategy (SMA crossover, a placeholder strategy, not a recommendation)
+    sma_fast: int = 5
+    sma_slow: int = 20
+    target_position_usd: Decimal = Decimal(200)
+
+    # Storage and dashboard
+    db_path: Path = field(default_factory=lambda: Path("data") / "autobot.sqlite3")
+    dashboard_host: str = "127.0.0.1"
+    dashboard_port: int = 8000
+
+    def __post_init__(self) -> None:
+        if self.sma_fast >= self.sma_slow:
+            raise ConfigError("SMA_FAST must be smaller than SMA_SLOW")
+        if self.max_trade_usd <= 0 or self.max_position_usd <= 0:
+            raise ConfigError("MAX_TRADE_USD and MAX_POSITION_USD must be > 0")
+        if self.max_trade_usd > self.max_position_usd:
+            raise ConfigError("MAX_TRADE_USD cannot exceed MAX_POSITION_USD")
+        if self.target_position_usd > self.max_position_usd:
+            raise ConfigError("TARGET_POSITION_USD cannot exceed MAX_POSITION_USD")
+        if self.min_trade_usd > self.max_trade_usd:
+            raise ConfigError("MIN_TRADE_USD cannot exceed MAX_TRADE_USD")
+        if self.daily_loss_limit_usd <= 0:
+            raise ConfigError("DAILY_LOSS_LIMIT_USD must be > 0")
+        if self.starting_cash_usd <= 0:
+            raise ConfigError("STARTING_CASH_USD must be > 0")
+        if self.slippage_bps >= 10_000:
+            raise ConfigError("SLIPPAGE_BPS must be below 10000")
+        if self.base_token == self.quote_token:
+            raise ConfigError("BASE_TOKEN and QUOTE_TOKEN must differ")
+        if not self.rpc_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+            raise ConfigError("RPC_URL must be https (or a local http node)")
+        if self.dashboard_host not in ("127.0.0.1", "localhost"):
+            # The dashboard has no login and can flip the kill switch, so it stays on this computer.
+            raise ConfigError("DASHBOARD_HOST must be 127.0.0.1 or localhost in this version")
+
+    @property
+    def slippage_rate(self) -> Decimal:
+        return self.slippage_bps / Decimal(10_000)
+
+    @property
+    def pool_fee_rate(self) -> Decimal:
+        return Decimal(self.expected_pool_fee) / Decimal(1_000_000)
+
+
+def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path | None = ".env") -> Settings:
+    """Build Settings from a dict (tests) or from os.environ plus an optional .env file."""
+    if env is None:
+        if dotenv_path is not None and Path(dotenv_path).is_file():
+            from dotenv import load_dotenv
+
+            load_dotenv(dotenv_path, override=False)
+        env = dict(os.environ)
+
+    mode = env.get("TRADING_MODE", "paper").strip().lower()
+    if mode != "paper":
+        raise ConfigError(
+            f"TRADING_MODE={mode!r} is not supported. This version only paper trades and never signs transactions."
+        )
+
+    return Settings(
+        rpc_url=env.get("RPC_URL", BASE_MAINNET_RPC).strip(),
+        chain_id=_int(env, "CHAIN_ID", BASE_CHAIN_ID),
+        pool_address=_addr(env, "POOL_ADDRESS", WETH_USDC_005_POOL),
+        base_token=_addr(env, "BASE_TOKEN", WETH_BASE),
+        quote_token=_addr(env, "QUOTE_TOKEN", USDC_BASE),
+        expected_pool_fee=_int(env, "EXPECTED_POOL_FEE", 500, minimum=0),
+        poll_seconds=_int(env, "POLL_SECONDS", 30),
+        rpc_timeout_seconds=_int(env, "RPC_TIMEOUT_SECONDS", 10),
+        starting_cash_usd=_dec(env, "STARTING_CASH_USD", "1000"),
+        slippage_bps=_dec(env, "SLIPPAGE_BPS", "10"),
+        gas_cost_usd=_dec(env, "GAS_COST_USD", "0.02"),
+        max_trade_usd=_dec(env, "MAX_TRADE_USD", "50"),
+        max_position_usd=_dec(env, "MAX_POSITION_USD", "300"),
+        daily_loss_limit_usd=_dec(env, "DAILY_LOSS_LIMIT_USD", "50"),
+        min_trade_usd=_dec(env, "MIN_TRADE_USD", "5"),
+        max_price_jump_pct=_dec(env, "MAX_PRICE_JUMP_PCT", "10"),
+        sma_fast=_int(env, "SMA_FAST", 5),
+        sma_slow=_int(env, "SMA_SLOW", 20),
+        target_position_usd=_dec(env, "TARGET_POSITION_USD", "200"),
+        db_path=Path(env.get("DB_PATH", str(Path("data") / "autobot.sqlite3"))),
+        dashboard_host=env.get("DASHBOARD_HOST", "127.0.0.1").strip(),
+        dashboard_port=_int(env, "DASHBOARD_PORT", 8000),
+    )
