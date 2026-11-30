@@ -1,7 +1,7 @@
 # auto_bot
 
 A **paper-trading** crypto bot plus a local web dashboard. It reads live prices from the
-Uniswap V3 WETH/USDC 0.05% pool on **Base**, decides trades with a simple strategy, runs every
+Uniswap V3 WETH/USDC 0.05% pool on **Base** (or from **OKX**, see below), decides trades with a simple strategy, runs every
 trade through risk limits, and records the trades it *would* make in a local SQLite database.
 
 **It never signs or sends a transaction.** There is no setting for a private key, the RPC client
@@ -76,6 +76,21 @@ Simulated and live runs should use different `DB_PATH`s so their histories don't
 To change settings, copy `.env.example` to `.env` and edit it. `.env` is git-ignored.
 `.env` and a relative `DB_PATH` are read from the folder you run the command in, so start the bot
 and the dashboard from the same folder. Both print the full database path on startup so you can check.
+
+## Using OKX prices
+
+Put `FEED=okx` in your `.env` (copy `.env.example` first), then start as usual with `start.bat`
+or `./start.sh`. The bot then reads the **ETH-USDT** mid price from OKX's public ticker
+(`GET /api/v5/market/ticker`), which needs **no account and no API key**. Trades are still paper
+trades in the local database. Fees switch to OKX's model: `OKX_TAKER_FEE_PCT` (default 0.1%, a guess
+for the regular tier) and no gas. USDT is counted as 1 USD.
+
+OKX history is kept in `data/autobot-okx.sqlite3`, separate from the Base DEX history.
+If `autobot verify` cannot reach `www.okx.com` from your region, set `OKX_BASE_URL` (for example
+`https://my.okx.com`).
+
+Placing orders on OKX's demo-trading exchange (with a demo API key) is the next step and is not in
+this version. No OKX API key is read or used anywhere yet.
 
 ## How it works
 

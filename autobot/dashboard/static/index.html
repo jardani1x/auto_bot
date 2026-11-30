@@ -51,14 +51,14 @@
   <header>
     <div>
       <h1>autobot <span class="badge" id="mode">PAPER</span></h1>
-      <div class="muted" id="market">loading…</div>
+      <div class="muted" id="market">loading...</div>
     </div>
     <div>
       <button id="killBtn" class="danger" type="button">Kill switch</button>
     </div>
   </header>
   <div class="banner hidden" id="killBanner"></div>
-  <div class="banner hidden" id="simBanner">Prices are <b>simulated</b> (offline demo), not from the chain.</div>
+  <div class="banner hidden" id="simBanner">Prices are <b>simulated</b> (offline demo), not live market data.</div>
   <div class="banner hidden" id="staleBanner"></div>
 
   <section class="grid" id="kpis"></section>
@@ -66,12 +66,12 @@
 
   <section class="charts">
     <div class="card"><div class="k">Equity (USD)</div><svg id="eqChart" role="img" aria-label="Equity over time"></svg><div class="k" id="eqSpan"></div></div>
-    <div class="card"><div class="k">WETH price (USDC)</div><svg id="pxChart" role="img" aria-label="Price over time"></svg><div class="k" id="pxSpan"></div></div>
+    <div class="card"><div class="k" id="pxTitle">Price</div><svg id="pxChart" role="img" aria-label="Price over time"></svg><div class="k" id="pxSpan"></div></div>
   </section>
 
   <h2>Trades</h2>
   <div class="card scroll"><table id="trades"><thead><tr>
-    <th class="l">Time (local)</th><th class="l">Side</th><th>Qty WETH</th><th>Fill price</th><th>Mid</th>
+    <th class="l">Time (local)</th><th class="l">Side</th><th id="qtyHead">Qty</th><th>Fill price</th><th>Mid</th>
     <th>Notional</th><th>Fees</th><th>Realized</th><th class="l">Reason</th></tr></thead><tbody></tbody></table></div>
 
   <h2>Events</h2>
@@ -97,6 +97,8 @@ function el(tag, text, className) {
 let killOn = false;
 
 function renderSummary(s) {
+  $("pxTitle").textContent = `${s.base_symbol} price (${s.quote_symbol})`;
+  $("qtyHead").textContent = `Qty ${s.base_symbol}`;
   $("market").textContent = `${s.market} · source: ${s.price_source || "none yet"} · last price ${s.last_price_ts ? localTime(s.last_price_ts) : "–"}`;
   $("simBanner").classList.toggle("hidden", s.price_source !== "simulated");
   const age = s.last_price_ts ? (Date.now() - new Date(s.last_price_ts)) / 1000 : null;
@@ -110,8 +112,8 @@ function renderSummary(s) {
     ["Realized", signed(s.realized_pnl), cls(s.realized_pnl)],
     ["Unrealized", signed(s.unrealized_pnl), cls(s.unrealized_pnl)],
     ["Fees paid", usd(s.fees_paid), ""],
-    ["Cash (USDC)", usd(s.cash), ""],
-    ["Position (WETH)", Number(s.position_qty).toFixed(6), ""],
+    [`Cash (${s.quote_symbol})`, usd(s.cash), ""],
+    [`Position (${s.base_symbol})`, Number(s.position_qty).toFixed(6), ""],
     ["Position value", usd(s.position_value), ""],
     ["Avg entry", num(s.position_qty) > 0 ? usd(s.avg_entry) : "–", ""],
     ["Last price", usd(s.last_price), ""],

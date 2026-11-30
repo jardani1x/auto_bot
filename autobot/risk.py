@@ -40,7 +40,7 @@ class RiskManager:
         self.s = settings
 
     def _est_fee(self, notional: Decimal) -> Decimal:
-        return notional * self.s.pool_fee_rate + self.s.gas_cost_usd
+        return notional * self.s.trade_fee_rate + self.s.fixed_fee_usd
 
     def decide(
         self,
@@ -74,7 +74,7 @@ class RiskManager:
             buy_px = mid * (1 + s.slippage_rate)
             notional = min(gap, s.max_trade_usd, s.max_position_usd - position_usd)
             # Leave room for fees in cash.
-            affordable = (pf.cash - s.gas_cost_usd) / (1 + s.pool_fee_rate)
+            affordable = (pf.cash - s.fixed_fee_usd) / (1 + s.trade_fee_rate)
             notional = min(notional, affordable)
             if notional < s.min_trade_usd:
                 return RiskDecision(None, "not enough cash for a minimum-size buy")

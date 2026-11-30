@@ -21,6 +21,7 @@ from .config import ConfigError, Settings, load_settings
 from .db import Database
 from .prices import (
     JsonRpcClient,
+    OkxTickerFeed,
     PoolMismatchError,
     PriceFeed,
     PriceFeedError,
@@ -32,6 +33,8 @@ from .prices import (
 def make_feed(s: Settings, simulate: bool) -> PriceFeed:
     if simulate:
         return SimulatedFeed()
+    if s.feed == "okx":
+        return OkxTickerFeed(s.okx_base_url, s.okx_inst_id, timeout=s.rpc_timeout_seconds)
     return UniswapV3PoolFeed(
         JsonRpcClient(s.rpc_url, timeout=s.rpc_timeout_seconds),
         pool=s.pool_address,
@@ -94,7 +97,7 @@ def cmd_verify(s: Settings) -> int:
     except (PoolMismatchError, PriceFeedError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 2
-    print(f"price: {tick.price:.4f} quote per base at {tick.ts.isoformat()}")
+    print(f"price: {tick.price:.4f} {s.quote_symbol} per {s.base_symbol} at {tick.ts.isoformat()}")
     return 0
 
 

@@ -108,5 +108,5 @@ def test_buy_limited_by_cash(settings):
     pf = Portfolio(starting_cash=D(20))
     d = r.decide(Target.LONG, pf, D(3000), D(0), False)
     assert d.order is not None
-    fee = d.order.qty * D(3000) * (1 + settings.slippage_rate) * settings.pool_fee_rate + settings.gas_cost_usd
+    fee = d.order.qty * D(3000) * (1 + settings.slippage_rate) * settings.trade_fee_rate + settings.fixed_fee_usd
     assert d.order.qty * D(3000) * (1 + settings.slippage_rate) + fee <= D(20)

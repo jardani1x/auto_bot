@@ -37,7 +37,7 @@ class PaperBroker(Broker):
         else:
             price = mid * (1 - self.s.slippage_rate)
         notional = order.qty * price
-        fee = notional * self.s.pool_fee_rate + self.s.gas_cost_usd
+        fee = notional * self.s.trade_fee_rate + self.s.fixed_fee_usd
         return Fill(side=order.side, qty=order.qty, price=price, mid=mid, fee_usd=fee)
 
 

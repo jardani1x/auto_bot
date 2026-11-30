@@ -69,7 +69,9 @@ def create_app(settings: Settings) -> FastAPI:
             equity = pf.equity(mark) if last else start
             return {
                 "mode": "paper",
-                "market": "WETH/USDC (Uniswap V3 0.05%, Base)",
+                "market": settings.market_label,
+                "base_symbol": settings.base_symbol,
+                "quote_symbol": settings.quote_symbol,
                 "price_source": last["source"] if last else None,
                 "last_price": _s(mark) if last else None,
                 "last_price_ts": last["ts"] if last else None,

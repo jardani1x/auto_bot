@@ -7,6 +7,7 @@ There is deliberately no setting for a private key: this version never signs any
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -21,6 +22,10 @@ BASE_CHAIN_ID = 8453
 WETH_USDC_005_POOL = "0xd0b53D9277642d899DF5C87A3966A349A798F224"
 WETH_BASE = "0x4200000000000000000000000000000000000006"
 USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
+
+
+FEEDS = ("base_dex", "okx")
+OKX_DEFAULT_URL = "https://www.okx.com"
 
 
 class ConfigError(ValueError):
@@ -60,6 +65,14 @@ def _addr(env: dict[str, str], key: str, default: str) -> str:
 
 @dataclass(frozen=True)
 class Settings:
+    # Where prices come from: "base_dex" (Uniswap V3 pool on Base) or "okx" (OKX public spot ticker)
+    feed: str = "base_dex"
+
+    # OKX (public market data only; no API key is used or accepted in this version)
+    okx_base_url: str = OKX_DEFAULT_URL
+    okx_inst_id: str = "ETH-USDT"  # quote is treated as 1 USD
+    okx_taker_fee_pct: Decimal = Decimal("0.1")  # [Guess] OKX regular-tier spot taker fee; check your tier
+
     # Chain and market
     rpc_url: str = BASE_MAINNET_RPC
     chain_id: int = BASE_CHAIN_ID
@@ -115,6 +128,14 @@ class Settings:
             raise ConfigError("BASE_TOKEN and QUOTE_TOKEN must differ")
         if not self.rpc_url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
             raise ConfigError("RPC_URL must be https (or a local http node)")
+        if self.feed not in FEEDS:
+            raise ConfigError(f"FEED must be one of {', '.join(FEEDS)}, got {self.feed!r}")
+        if not self.okx_base_url.startswith("https://"):
+            raise ConfigError("OKX_BASE_URL must start with https://")
+        if not re.fullmatch(r"[A-Z0-9]{2,15}-[A-Z0-9]{2,15}", self.okx_inst_id):
+            raise ConfigError(f"OKX_INST_ID must look like ETH-USDT, got {self.okx_inst_id!r}")
+        if not 0 <= self.okx_taker_fee_pct < 5:
+            raise ConfigError("OKX_TAKER_FEE_PCT must be between 0 and 5")
         if self.dashboard_host not in ("127.0.0.1", "localhost"):
             # The dashboard has no login and can flip the kill switch, so it stays on this computer.
             raise ConfigError("DASHBOARD_HOST must be 127.0.0.1 or localhost in this version")
@@ -126,6 +147,30 @@ class Settings:
     @property
     def pool_fee_rate(self) -> Decimal:
         return Decimal(self.expected_pool_fee) / Decimal(1_000_000)
+
+    @property
+    def trade_fee_rate(self) -> Decimal:
+        """Fee charged as a fraction of notional: the pool fee on the DEX, the taker fee on OKX."""
+        return self.okx_taker_fee_pct / 100 if self.feed == "okx" else self.pool_fee_rate
+
+    @property
+    def fixed_fee_usd(self) -> Decimal:
+        """Flat cost per trade: gas on Base; zero on a centralised exchange."""
+        return Decimal(0) if self.feed == "okx" else self.gas_cost_usd
+
+    @property
+    def base_symbol(self) -> str:
+        return self.okx_inst_id.split("-")[0] if self.feed == "okx" else "WETH"
+
+    @property
+    def quote_symbol(self) -> str:
+        return self.okx_inst_id.split("-")[1] if self.feed == "okx" else "USDC"
+
+    @property
+    def market_label(self) -> str:
+        if self.feed == "okx":
+            return f"{self.okx_inst_id} (OKX spot, prices only)"
+        return "WETH/USDC (Uniswap V3 0.05%, Base)"
 
 
 def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path | None = ".env") -> Settings:
@@ -143,7 +188,13 @@ def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path 
             f"TRADING_MODE={mode!r} is not supported. This version only paper trades and never signs transactions."
         )
 
+    feed = env.get("FEED", "base_dex").strip().lower()
+    default_db = Path("data") / ("autobot-okx.sqlite3" if feed == "okx" else "autobot.sqlite3")
     return Settings(
+        feed=feed,
+        okx_base_url=env.get("OKX_BASE_URL", OKX_DEFAULT_URL).strip().rstrip("/"),
+        okx_inst_id=env.get("OKX_INST_ID", "ETH-USDT").strip().upper(),
+        okx_taker_fee_pct=_dec(env, "OKX_TAKER_FEE_PCT", "0.1"),
         rpc_url=env.get("RPC_URL", BASE_MAINNET_RPC).strip(),
         chain_id=_int(env, "CHAIN_ID", BASE_CHAIN_ID),
         pool_address=_addr(env, "POOL_ADDRESS", WETH_USDC_005_POOL),
@@ -153,7 +204,8 @@ def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path 
         poll_seconds=_int(env, "POLL_SECONDS", 30),
         rpc_timeout_seconds=_int(env, "RPC_TIMEOUT_SECONDS", 10),
         starting_cash_usd=_dec(env, "STARTING_CASH_USD", "1000"),
-        slippage_bps=_dec(env, "SLIPPAGE_BPS", "10"),
+        # [Guess] DEX price impact for ~$50 vs. crossing half the spread on a deep CEX book.
+        slippage_bps=_dec(env, "SLIPPAGE_BPS", "2" if feed == "okx" else "10"),
         gas_cost_usd=_dec(env, "GAS_COST_USD", "0.02"),
         max_trade_usd=_dec(env, "MAX_TRADE_USD", "50"),
         max_position_usd=_dec(env, "MAX_POSITION_USD", "300"),
@@ -163,7 +215,8 @@ def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path 
         sma_fast=_int(env, "SMA_FAST", 5),
         sma_slow=_int(env, "SMA_SLOW", 20),
         target_position_usd=_dec(env, "TARGET_POSITION_USD", "200"),
-        db_path=Path(env.get("DB_PATH", str(Path("data") / "autobot.sqlite3"))),
+        # Each feed gets its own database by default so their histories never mix.
+        db_path=Path(env.get("DB_PATH", str(default_db))),
         dashboard_host=env.get("DASHBOARD_HOST", "127.0.0.1").strip(),
         dashboard_port=_int(env, "DASHBOARD_PORT", 8000),
     )

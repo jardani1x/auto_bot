@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -204,3 +205,82 @@ class SimulatedFeed:
         shock = Decimal(str(self.rng.gauss(0, self.vol)))
         self.price = max(Decimal("0.01"), self.price * (1 + shock))
         return PriceTick(ts=now_utc(), price=self.price.quantize(Decimal("0.000001")), source=self.source_name)
+
+
+class OkxTickerFeed:
+    """Mid price from OKX's public spot ticker (GET /api/v5/market/ticker). No API key, read-only.
+
+    Response shape: {"code": "0", "msg": "", "data": [{"instId": "ETH-USDT", "last": "...",
+    "bidPx": "...", "askPx": "...", "ts": "<ms since epoch>", ...}]}
+    """
+
+    source_name = "okx"
+    MAX_AGE_SECONDS = 120
+
+    def __init__(self, base_url: str, inst_id: str, timeout: float = 10.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.inst_id = inst_id
+        self.timeout = timeout
+
+    def _get_ticker(self) -> dict[str, Any]:
+        query = urllib.parse.urlencode({"instId": self.inst_id})
+        req = urllib.request.Request(
+            f"{self.base_url}/api/v5/market/ticker?{query}",
+            headers={"Accept": "application/json", "User-Agent": "autobot-paper/0.1"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                payload = json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            raise PriceFeedError(f"OKX ticker HTTP {exc.code}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            raise PriceFeedError(f"OKX ticker request failed: {exc}") from exc
+        return self._parse(payload)
+
+    def _parse(self, payload: Any) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise PriceFeedError("OKX returned a non-object response")
+        if str(payload.get("code")) != "0":
+            raise PriceFeedError(f"OKX error {payload.get('code')}: {payload.get('msg')}")
+        data = payload.get("data")
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            raise PriceFeedError("OKX returned no ticker data")
+        return data[0]
+
+    @staticmethod
+    def _dec(row: dict[str, Any], key: str) -> Decimal:
+        try:
+            value = Decimal(str(row.get(key, "")))
+        except ArithmeticError:
+            return Decimal(0)
+        return value if value.is_finite() else Decimal(0)
+
+    def verify(self) -> str:
+        row = self._get_ticker()
+        if row.get("instId") != self.inst_id:
+            raise PoolMismatchError(f"OKX answered for {row.get('instId')!r}, expected {self.inst_id!r}")
+        if row.get("instType") not in (None, "SPOT"):
+            raise PoolMismatchError(f"{self.inst_id} is {row.get('instType')}, expected SPOT")
+        tick = self._to_tick(row)
+        return f"OKX {self.base_url} {self.inst_id} spot, mid {tick.price}"
+
+    def _to_tick(self, row: dict[str, Any]) -> PriceTick:
+        bid, ask, last = self._dec(row, "bidPx"), self._dec(row, "askPx"), self._dec(row, "last")
+        if bid > 0 and ask > 0 and ask >= bid:
+            price = (bid + ask) / 2
+        elif last > 0:
+            price = last
+        else:
+            raise PriceFeedError(f"OKX ticker for {self.inst_id} has no usable price")
+        try:
+            ts = datetime.fromtimestamp(int(row["ts"]) / 1000, tz=timezone.utc)
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            raise PriceFeedError("OKX ticker has no valid timestamp") from exc
+        age = (now_utc() - ts).total_seconds()
+        if age > self.MAX_AGE_SECONDS:
+            raise PriceFeedError(f"OKX ticker is {age:.0f}s old; refusing a stale price")
+        return PriceTick(ts=now_utc(), price=price, source=self.source_name)
+
+    def latest(self) -> PriceTick:
+        return self._to_tick(self._get_ticker())
