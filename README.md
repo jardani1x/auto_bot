@@ -92,6 +92,41 @@ If `autobot verify` cannot reach `www.okx.com` from your region, set `OKX_BASE_U
 Placing orders on OKX's demo-trading exchange (with a demo API key) is the next step and is not in
 this version. No OKX API key is read or used anywhere yet.
 
+## Strategy lab (research, recommends only)
+
+The lab tests trading ideas on real OKX price history and logs **every** result, including
+why each failure failed. It never changes what the bot trades; that stays your decision.
+
+```bash
+autobot research fetch --days 365     # download 1-hour ETH-USDT candles from OKX (public, no key)
+autobot research run                  # test every strategy, log results, write data/research/report.md
+autobot research lessons              # what all runs so far have taught
+```
+
+How a strategy is judged (walk-forward):
+1. The first half of the history is for tuning. The second half is split into 4 windows.
+2. For each window the lab picks the strategy's best settings using only earlier data, then trades
+   them on that window it has never seen. Only these unseen-data results count.
+3. A strategy **passes** only if, on unseen data, it makes money after OKX fees and slippage, beats
+   simply holding on a risk-adjusted basis, trades at least 10 times, stays within a 35% drawdown,
+   and passes the luck check (deflated Sharpe ratio >= 0.95, Bailey & Lopez de Prado 2014), which
+   accounts for how many variations were tried.
+
+Every failure gets plain-English reasons: loses money, only loses because of fees, overfit,
+too few trades, worse than holding, drawdown too deep, or could be luck. Results are logged in
+`data/research/runs.sqlite3`; re-running on the same data is skipped unless you pass `--force`.
+A strategy type that fails 3+ times for the same main reason and never passes is marked retired.
+
+Candidates: time-series momentum (Moskowitz, Ooi & Pedersen 2012), volatility-scaled momentum
+(Moreira & Muir 2017), Donchian breakout, short-term mean reversion, the bot's current moving-average
+crossover, and buy-and-hold as the benchmark. Expect most to fail on real data: published edges
+shrink after publication (McLean & Pontiff 2016) and fees matter a lot at small trade sizes.
+
+How the lab itself was checked: on 20 synthetic random walks (no edge exists) it produced 0 false
+passes out of 100 verdicts; on synthetic trending data it found the momentum strategy in 9 of 10 cases;
+it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because
+of fees" when a profitable-before-fees strategy is run with high costs.
+
 ## How it works
 
 ```

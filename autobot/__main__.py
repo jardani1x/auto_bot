@@ -28,6 +28,7 @@ from .prices import (
     SimulatedFeed,
     UniswapV3PoolFeed,
 )
+from .research import cli as research_cli
 
 
 def make_feed(s: Settings, simulate: bool) -> PriceFeed:
@@ -102,7 +103,9 @@ def cmd_verify(s: Settings) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="autobot", description="Paper-trading bot for a Base DEX pool.")
+    p = argparse.ArgumentParser(
+        prog="autobot", description="Paper-trading bot (Base DEX or OKX prices) with a strategy lab."
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--simulate", action="store_true", help="use an offline random-walk feed")
@@ -112,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     k = sub.add_parser("kill")
     k.add_argument("reason", nargs="?", default="manual stop from CLI")
     sub.add_parser("unkill")
+    research_cli.add_parser(sub)
     args = p.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -127,6 +131,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_dashboard(s)
     if args.cmd == "verify":
         return cmd_verify(s)
+    if args.cmd == "research":
+        return research_cli.main(s, args)
     db = Database(s.db_path)
     try:
         db.set_kill_switch(args.cmd == "kill", args.reason if args.cmd == "kill" else "cleared from CLI")
