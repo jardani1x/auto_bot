@@ -222,3 +222,66 @@ def test_research_cli_end_to_end(tmp_path):
 def test_no_false_passes_across_random_walks(seed):
     """Over 20 random walks (100 strategy verdicts) during development there were 0 false passes; keep 5 here."""
     assert evaluate(random_walk(seed=seed), COST, HOURLY).passed == []
+
+
+# --- the three candidate strategies ------------------------------------------
+
+
+def test_efficiency_ratio_by_hand():
+    """Straight line = 1, there-and-back = 0, half the path wasted = 0.5."""
+    from autobot.research.strategies import efficiency_ratio
+
+    assert efficiency_ratio([1.0, 2.0, 3.0], 2) == [None, None, 1.0]
+    assert efficiency_ratio([1.0, 2.0, 1.0], 2)[2] == 0.0
+    assert efficiency_ratio([1.0, 3.0, 2.0, 3.0], 3)[3] == pytest.approx(2 / 4)
+
+
+def test_trend_vote_holds_the_fraction_of_lookbacks_saying_up():
+    """Rising prices: every lookback says up once it has enough history."""
+    closes = [100.0 + i for i in range(50)]
+    exp = family("trend_vote").signal(closes, {"horizons": [5, 10, 20, 40]})
+    assert exp[3] == 0.0  # no lookback has enough history yet
+    assert exp[7] == 0.25  # only the 5-bar lookback can vote
+    assert exp[49] == 1.0
+
+
+def test_calm_trend_sits_out_a_choppy_rise():
+    """Same net rise, but one path is clean and one zig-zags: only the clean one is held."""
+    clean = [100.0 + i for i in range(30)]
+    choppy = [100.0 + i + (8.0 if i % 2 else 0.0) for i in range(30)]
+    p = {"lookback": 10, "er_min": 0.3}
+    assert family("calm_trend").signal(clean, p)[-1] == 1.0
+    assert choppy[-1] > choppy[-11]  # momentum alone would hold it
+    assert family("calm_trend").signal(choppy, p)[-1] == 0.0
+
+
+def test_squeeze_breakout_needs_a_quiet_spell_first():
+    """A breakout after a calm stretch is bought; the same breakout after a wild stretch is not."""
+    rng = random.Random(7)
+    wild = [100.0 * math.exp(rng.gauss(0, 0.02)) for _ in range(80)]
+    calm = wild[:60] + [100.0 * (1 + 0.0005 * ((-1) ** i)) for i in range(20)]
+    p = {"n": 10, "squeeze": 0.6}
+    calm_exp = family("squeeze_breakout").signal(calm + [130.0], p)
+    wild_exp = family("squeeze_breakout").signal(wild + [130.0], p)
+    assert calm_exp[-1] == 1.0
+    assert wild_exp[-1] == 0.0
+
+
+def trend_and_chop(n=6000, seed=5):
+    """Clean trends mixed with wild sideways spells: built to reward a strategy that sits out the chop."""
+    rng, c, mode = random.Random(seed), [3000.0], "chop"
+    for i in range(n - 1):
+        if i % 300 == 0:
+            mode = rng.choice(["up", "down", "chop"])
+        if mode == "chop":
+            c.append(c[-1] * math.exp(rng.gauss(0, 0.012)))
+        else:
+            c.append(c[-1] * math.exp((0.002 if mode == "up" else -0.002) + rng.gauss(0, 0.004)))
+    return c
+
+
+def test_calm_trend_passes_where_chop_filter_should_help():
+    """Sanity check of the design, not proof of an edge: this market was built to suit it."""
+    res = by_name(evaluate(trend_and_chop(), COST, HOURLY))
+    assert res["calm_trend"].verdict == "pass", res["calm_trend"].reasons
+    assert res["calm_trend"].oos.sharpe > res["tsmom"].oos.sharpe

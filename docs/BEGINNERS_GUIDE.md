@@ -69,6 +69,8 @@ The dashboard (`dashboard/`) only reads that database and shows it. Its one butt
 | Moving average (SMA) | The average of the last N prices. |
 | Momentum | "Prices that went up tend to keep going up for a while." |
 | Mean reversion | "Prices that fell far below average tend to bounce back." |
+| Efficiency ratio | How straight the price path was: net move divided by total distance travelled (0 = zig-zag, 1 = straight line). |
+| Volatility squeeze | A spell where prices wobble much less than usual. |
 | Backtest | Replaying past prices to see how a strategy would have done. |
 | Walk-forward | Tuning on older data, then judging only on later data the strategy never saw. |
 | Overfitting | A strategy tuned so tightly to the past that it fails on new data. |

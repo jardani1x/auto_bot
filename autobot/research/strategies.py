@@ -10,6 +10,12 @@ Sources for the ideas (not for parameters, which are tested here, not copied):
 - Breakout (Donchian channel): classic trend-following rule, e.g. the 1980s "Turtle" system.
 - Short-term reversal: Lehmann 1990; Jegadeesh 1990.
 - Moving-average crossover: the paper bot's current placeholder.
+- Efficiency ratio (how "straight" the price path is): Kaufman, "Trading Systems and Methods".
+- Volatility squeeze then breakout: a common chartist idea (e.g. Bollinger's "squeeze").
+
+The three "candidate" strategies at the bottom (trend_vote, calm_trend, squeeze_breakout) are this
+project's own combinations of those building blocks. Honest note: none of the pieces is new, and a
+new combination is not the same as an edge. They only earn a place in the bot if the lab passes them.
 """
 
 from __future__ import annotations
@@ -126,6 +132,78 @@ def mean_reversion(closes: list[float], p: dict[str, Any]) -> list[float]:
     return out
 
 
+def efficiency_ratio(closes: list[float], n: int) -> list[float | None]:
+    """How straight the price path was over the last `n` bars, from 0 (pure zig-zag) to 1 (a straight line).
+
+    It is the net move divided by the total distance travelled. Example: up 10 then down 10 = 0.
+    """
+    steps = [0.0] + [abs(closes[i] - closes[i - 1]) for i in range(1, len(closes))]
+    path = _prefix(steps)
+    out: list[float | None] = []
+    for i in range(len(closes)):
+        if i < n:
+            out.append(None)
+            continue
+        travelled = path[i + 1] - path[i + 1 - n]
+        out.append(abs(closes[i] - closes[i - n]) / travelled if travelled > 0 else 0.0)
+    return out
+
+
+def trend_vote(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 1: ask several momentum lookbacks to vote; hold the fraction that say "up".
+
+    Why it might work: no single lookback has to be guessed right, so there is less to overfit.
+    Example: 3 of 5 lookbacks up = hold 60%.
+    """
+    horizons = p["horizons"]
+    out = []
+    for i in range(len(closes)):
+        votes = sum(1 for n in horizons if i >= n and closes[i] > closes[i - n])
+        out.append(votes / len(horizons))
+    return out
+
+
+def calm_trend(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 2: momentum, but only when the trend is "clean" (efficiency ratio above `er_min`).
+
+    Why it might work: in choppy markets momentum gets whipsawed and pays fees on every flip;
+    sitting those periods out could keep the trend profits and skip the losses.
+    """
+    n, er_min = p["lookback"], p["er_min"]
+    er = efficiency_ratio(closes, n)
+    out = []
+    for i in range(len(closes)):
+        e = er[i]
+        out.append(1.0 if e is not None and e >= er_min and closes[i] > closes[i - n] else 0.0)
+    return out
+
+
+def squeeze_breakout(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 3: after an unusually quiet spell, buy a breakout above the recent high.
+
+    "Quiet" = short-term wobble (last n bars) below `squeeze` times the long-term wobble (last 4n bars).
+    Exit like the breakout strategy: on a close below the low of the last n/2 bars.
+    Why it might work: quiet periods often end in a big move; this only joins upward ones.
+    """
+    n, squeeze = p["n"], p["squeeze"]
+    lr = log_returns(closes)
+    short_vol, long_vol = rolling_std(lr, n), rolling_std(lr, 4 * n)
+    exit_n = max(2, n // 2)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        if i >= n:
+            # Was the market quiet just BEFORE this bar? (Uses bar i-1, so the breakout bar itself
+            # does not count against the "quiet" test.)
+            sv, lv = short_vol[i - 1], long_vol[i - 1]
+            quiet = sv is not None and lv is not None and lv > 0 and sv < squeeze * lv
+            if pos == 0.0 and quiet and closes[i] > max(closes[i - n : i]):
+                pos = 1.0
+            elif pos == 1.0 and closes[i] < min(closes[i - exit_n : i]):
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
 @dataclass(frozen=True)
 class Family:
     """One type of strategy plus the settings to try for it."""
@@ -163,6 +241,25 @@ FAMILIES: list[Family] = [
     ),
     Family("donchian", donchian, {"n": [24, 72, 168, 336]}, "Channel breakout trend following."),
     Family("mean_reversion", mean_reversion, {"window": [24, 72], "z": [1.5, 2.0, 2.5]}, "Short-term reversal."),
+    # --- this project's own candidates (see the note at the top of this file) ---
+    Family(
+        "trend_vote",
+        trend_vote,
+        {"horizons": [[24, 72, 168], [72, 168, 336, 720], [24, 72, 168, 336, 720]]},
+        "Candidate: several momentum lookbacks vote; hold the fraction saying up.",
+    ),
+    Family(
+        "calm_trend",
+        calm_trend,
+        {"lookback": [72, 168, 336], "er_min": [0.1, 0.2, 0.3]},
+        "Candidate: momentum only when the price path is clean, sit out choppy markets.",
+    ),
+    Family(
+        "squeeze_breakout",
+        squeeze_breakout,
+        {"n": [24, 72], "squeeze": [0.6, 0.8]},
+        "Candidate: buy an upside breakout that follows an unusually quiet spell.",
+    ),
 ]
 
 

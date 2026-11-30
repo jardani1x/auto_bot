@@ -143,6 +143,13 @@ Candidates: time-series momentum (Moskowitz, Ooi & Pedersen 2012), volatility-sc
 crossover, and buy-and-hold as the benchmark. Expect most to fail on real data: published edges
 shrink after publication (McLean & Pontiff 2016) and fees matter a lot at small trade sizes.
 
+Three of the candidates are this project's own combinations, added to be tested, not trusted:
+`trend_vote` (several momentum lookbacks vote, so no single lookback has to be guessed),
+`calm_trend` (momentum only when the price path is clean, measured by Kaufman's efficiency ratio,
+to sit out choppy markets) and `squeeze_breakout` (buy an upside breakout only after an unusually
+quiet spell). The building blocks are all known; being a new combination is not evidence of an edge.
+Adding them also makes the luck check stricter for every strategy, because more variations were tried.
+
 How the lab itself was checked: on 20 synthetic random walks (no edge exists) it produced 0 false
 passes out of 100 verdicts; on synthetic trending data it found the momentum strategy in 9 of 10 cases;
 it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because
