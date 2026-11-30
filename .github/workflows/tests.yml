@@ -25,7 +25,7 @@ jobs:
       - name: Install
         run: python -m pip install -e ".[dev]"
       - name: Lint
-        run: python -m ruff check autobot tests
+        run: python -m ruff check autobot tests scripts
       - name: Tests
         run: python -m pytest -q
       - name: CLI smoke test (installed command)
@@ -38,3 +38,43 @@ jobs:
           autobot run --simulate --steps 3
           autobot kill "ci smoke test"
           autobot unkill
+
+  launchers:
+    name: launcher on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      AUTOBOT_NONINTERACTIVE: "1"
+      AUTOBOT_NO_BROWSER: "1"
+      POLL_SECONDS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: start.sh (first run installs, second run reuses .venv)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ./start.sh --simulate --steps 3 | tee first.log
+          grep -q "Libraries installed." first.log
+          ./start.sh --simulate --steps 3 | tee second.log
+          grep -q "Libraries already installed." second.log
+      - name: start.bat (first run installs, second run reuses .venv)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call start.bat --simulate --steps 3 > first.log 2>&1
+          set RC=%ERRORLEVEL%
+          type first.log
+          if not "%RC%"=="0" exit /b 1
+          findstr /C:"Libraries installed." first.log || exit /b 1
+          call start.bat --simulate --steps 3 > second.log 2>&1
+          set RC=%ERRORLEVEL%
+          type second.log
+          if not "%RC%"=="0" exit /b 1
+          findstr /C:"Libraries already installed." second.log || exit /b 1

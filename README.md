@@ -10,7 +10,31 @@ refused at startup, and a test fails if signing code appears in the package.
 
 ![dashboard](docs/dashboard.png)
 
-## Quick start
+## One-click start
+
+| System | How |
+| --- | --- |
+| Windows | Double-click **`start.bat`** (or run `start.bat` in a terminal) |
+| macOS / Linux | Run **`./start.sh`** in a terminal |
+
+The launcher:
+
+1. Looks for Python 3.10 or newer. If it is missing it **asks first**, then installs it:
+   Windows uses `winget` for your user account only (no admin); macOS uses Homebrew; Linux uses
+   `apt`, `dnf`, `pacman` or `zypper` (these need `sudo`, so they ask for your password). If none of
+   those is available it tells you where to download Python and stops.
+2. Creates the `.venv` virtual environment if it is not there.
+3. Installs the libraries into `.venv` if any are missing, or if `pyproject.toml` changed since the
+   last install. Otherwise it skips straight to step 4.
+4. Starts the dashboard (a second window on Windows, in the background on macOS/Linux), opens
+   http://127.0.0.1:8000 in your browser, and runs the bot. Ctrl+C stops the bot; on macOS/Linux it
+   also stops the dashboard, on Windows close the "autobot dashboard" window.
+
+Anything after the launcher name is passed to the bot, so `start.bat --simulate` or
+`./start.sh --simulate` runs on offline demo prices. Set `AUTOBOT_NO_DASHBOARD=1`,
+`AUTOBOT_NO_BROWSER=1` or `AUTOBOT_NONINTERACTIVE=1` (never ask, never pause) to change the defaults.
+
+## Manual setup
 
 Works on **Windows, macOS and Linux** with Python 3.10 or newer. CI runs the tests on all three.
 

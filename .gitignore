@@ -23,3 +23,5 @@ venv/
 *.egg-info/
 build/
 dist/
+first.log
+second.log
