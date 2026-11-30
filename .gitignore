@@ -1,0 +1,94 @@
+# =====================================================================
+# SECRETS - never commit these. This repo drives a funded hot wallet:
+# a leaked private key or seed phrase is drained within minutes by bots
+# that scan GitHub. If one is ever committed, treat the wallet as
+# compromised: move the funds out first, then clean git history.
+# =====================================================================
+
+# Environment files (keep only the placeholder template)
+.env
+.env.*
+*.env
+!.env.example
+
+# Private keys, seed phrases, mnemonics
+*.key
+*.pem
+*.p12
+*.pfx
+*.der
+*.asc
+*.gpg
+id_rsa*
+id_ed25519*
+# (patterns limited to data-file extensions so source files such as
+#  privateKeyLoader.ts or secrets.py are NOT silently ignored)
+*private*key*.txt
+*private*key*.json
+*privkey*.txt
+*privkey*.json
+*mnemonic*.txt
+*mnemonic*.json
+*seed*phrase*.txt
+*seedphrase*.txt
+*recovery*phrase*.txt
+.secrets/
+wallet.json
+wallets/
+credentials.json
+secrets.json
+secrets.yaml
+secrets.yml
+
+# Encrypted keystores (geth / MetaMask / ethers / web3 exports)
+keystore/
+keystores/
+UTC--*
+*.keystore
+*.jks
+
+# Foundry / Brownie local data (may contain signed txs / addresses)
+broadcast/
+.brownie/
+
+# =====================================================================
+# Language and tooling noise (stack not chosen yet: Node + Python both)
+# =====================================================================
+
+# Node
+node_modules/
+dist/
+build/
+.next/
+out/
+coverage/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.turbo/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Bot runtime data (trade logs and local DBs can reveal positions)
+*.log
+logs/
+*.sqlite
+*.sqlite3
+*.db
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.swp
