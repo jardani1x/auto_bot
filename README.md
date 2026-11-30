@@ -12,23 +12,46 @@ refused at startup, and a test fails if signing code appears in the package.
 
 ## Quick start
 
-Needs Python 3.10 or newer.
+Works on **Windows, macOS and Linux** with Python 3.10 or newer. CI runs the tests on all three.
 
-```bash
-python -m venv .venv
-# Windows:  .venv\Scripts\activate      macOS/Linux:  source .venv/bin/activate
-pip install -r requirements.txt
+**Windows (PowerShell or Command Prompt)**
 
-python -m autobot verify          # checks the RPC, the pool's tokens and fee, prints one live price
-python -m autobot run             # starts the paper bot (Ctrl+C to stop)
-python -m autobot dashboard       # in a second terminal, then open http://127.0.0.1:8000
+```powershell
+cd "C:\path\to\auto_bot"
+py -m venv .venv
+.venv\Scripts\activate
+# PowerShell may block activate.ps1 the first time; if so run once:
+#   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+pip install -e ".[dev]"
 ```
 
-No network or just want to see it move? `python -m autobot run --simulate` uses an offline
+**macOS / Linux**
+
+```bash
+cd /path/to/auto_bot
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+Then, the same on every OS (with the virtual environment active):
+
+```bash
+autobot verify          # checks the RPC, the pool's tokens and fee, prints one live price
+autobot run             # starts the paper bot (Ctrl+C to stop)
+autobot dashboard       # in a second terminal, then open http://127.0.0.1:8000
+```
+
+`python -m autobot <command>` does the same thing if you prefer not to install the command
+(`pip install -r requirements.txt` instead of `pip install -e ".[dev]"`).
+
+No network or just want to see it move? `autobot run --simulate` uses an offline
 random-walk feed. The dashboard shows a "simulated" banner whenever that is the price source.
 Simulated and live runs should use different `DB_PATH`s so their histories don't mix.
 
 To change settings, copy `.env.example` to `.env` and edit it. `.env` is git-ignored.
+`.env` and a relative `DB_PATH` are read from the folder you run the command in, so start the bot
+and the dashboard from the same folder. Both print the full database path on startup so you can check.
 
 ## How it works
 
@@ -88,4 +111,6 @@ recorded instead of quotes.
 pytest
 ```
 
-The tests use fake RPC responses (ABI-encoded like a real node), so they run offline.
+The tests use fake RPC responses (ABI-encoded like a real node), so they run offline. They include
+a subprocess test that runs the real command line. GitHub Actions runs lint, tests and a CLI smoke
+test on Ubuntu, Windows and macOS with Python 3.10 and 3.13 (`.github/workflows/tests.yml`).

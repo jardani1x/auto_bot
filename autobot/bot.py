@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -151,4 +152,7 @@ class Bot:
                 break
             # Back off on repeated feed errors, capped at 5 minutes.
             backoff = min(2**self.consecutive_errors, 10) if self.consecutive_errors else 1
-            stop.wait(min(self.s.poll_seconds * backoff, 300))
+            deadline = time.monotonic() + min(self.s.poll_seconds * backoff, 300)
+            # Wait in short slices: on Windows a long Event.wait() delays Ctrl+C until it times out.
+            while not stop.is_set() and (remaining := deadline - time.monotonic()) > 0:
+                stop.wait(min(remaining, 0.5))

@@ -14,6 +14,7 @@ import logging
 import signal
 import sys
 import threading
+from pathlib import Path
 
 from .broker import PaperBroker
 from .config import ConfigError, Settings, load_settings
@@ -54,12 +55,13 @@ def cmd_run(s: Settings, simulate: bool, steps: int | None) -> int:
         print(f"cannot reach the price source: {exc}", file=sys.stderr)
         return 3
     db = Database(s.db_path)
+    print(f"database: {Path(s.db_path).resolve()}")
     bot = Bot(s, feed, db, PaperBroker(s))
     db.log("info", f"bot started (paper, feed={feed.source_name})")
     stop = threading.Event()
 
     def _stop(*_: object) -> None:
-        print("\nstopping…")
+        print("\nstopping...")
         stop.set()
 
     signal.signal(signal.SIGINT, _stop)
@@ -78,7 +80,8 @@ def cmd_dashboard(s: Settings) -> int:
 
     from .dashboard.app import create_app
 
-    print(f"dashboard: http://{s.dashboard_host}:{s.dashboard_port}")
+    print(f"database: {Path(s.db_path).resolve()}")
+    print(f"dashboard: http://{s.dashboard_host}:{s.dashboard_port}  (Ctrl+C to stop)")
     uvicorn.run(create_app(s), host=s.dashboard_host, port=s.dashboard_port, log_level="warning")
     return 0
 

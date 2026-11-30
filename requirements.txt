@@ -1,4 +1,6 @@
-# Version ranges tested on 2026-11-30 with Python 3.10 and 3.13.
+# Runtime and test dependencies. The same ranges live in pyproject.toml;
+# `pip install -e ".[dev]"` installs both plus the `autobot` command.
+# Ranges tested on 2026-11-30 with Python 3.10 and 3.13.
 eth-abi>=5,<7
 eth-utils>=5,<7
 eth-hash[pycryptodome]>=0.7,<1  # keccak backend that eth-utils needs for address checksums
