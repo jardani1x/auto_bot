@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from dataclasses import dataclass
@@ -126,10 +127,12 @@ class Bot:
             return StepResult(tick, decision.note)
 
         fill = self.broker.execute(decision.order, tick.price)
-        realized = self.pf.apply(fill)  # raises before anything is written if the fill is impossible
-        self.db.record_trade_and_equity(
-            tick.ts, fill, realized, decision.order.reason, tick.source, self.pf, tick.price
-        )
+        # Apply to a copy and only adopt it once the trade is safely in the database, so a failed
+        # write cannot leave an in-memory position that the trades table (the source of truth) lacks.
+        new_pf = copy.deepcopy(self.pf)
+        realized = new_pf.apply(fill)  # raises before anything is written if the fill is impossible
+        self.db.record_trade_and_equity(tick.ts, fill, realized, decision.order.reason, tick.source, new_pf, tick.price)
+        self.pf = new_pf
         msg = f"PAPER {fill.side.value} {fill.qty:.6f} @ {fill.price:.2f} (fee {fill.fee_usd:.4f})"
         return StepResult(tick, msg, traded=True)
 

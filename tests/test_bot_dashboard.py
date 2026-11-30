@@ -127,3 +127,23 @@ def test_inconsistent_outliers_never_accepted(settings):
 def test_dashboard_cannot_be_exposed(tmp_path):
     with pytest.raises(ConfigError):
         load_settings({"DASHBOARD_HOST": "0.0.0.0", "DB_PATH": str(tmp_path / "x")}, dotenv_path=None)
+
+
+def test_failed_trade_write_leaves_portfolio_unchanged(settings, monkeypatch):
+    import sqlite3
+
+    db = Database(settings.db_path)
+    bot = Bot(settings, ListFeed(UP_THEN_DOWN), db, PaperBroker(settings))
+
+    def boom(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(db, "record_trade_and_equity", boom)
+    for _ in UP_THEN_DOWN:
+        try:
+            bot.step()
+        except sqlite3.OperationalError:
+            pass
+    assert bot.pf.qty == 0 and bot.pf.cash == D(1000) and bot.pf.trade_count == 0
+    monkeypatch.undo()
+    assert db.replay_portfolio(D(1000)).qty == bot.pf.qty
