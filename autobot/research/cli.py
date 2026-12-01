@@ -130,7 +130,15 @@ def main(s: Settings, args: argparse.Namespace) -> int:
         cr = cost_rate(s)
         try:
             result = run_and_log(
-                log, closes, cr, bars_per_year, data_id, Criteria(), force=args.force, families=families
+                log,
+                closes,
+                cr,
+                bars_per_year,
+                data_id,
+                Criteria(),
+                force=args.force,
+                families=families,
+                times=[c.ts for c in candles],
             )
         except ValueError as exc:
             print(f"FAILED: {exc}", file=sys.stderr)

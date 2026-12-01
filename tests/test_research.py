@@ -326,3 +326,93 @@ def test_cli_rejects_unknown_strategy_and_bad_market(tmp_path):
     assert r.returncode == 2 and "unknown strategy magic" in r.stderr
     r = run_cli(tmp_path, "run", "--inst", "BTC/USDT;")
     assert r.returncode == 2 and "--inst" in r.stderr
+
+
+# --- non-trend candidates ----------------------------------------------------------------
+
+MONDAY_2024 = 1_704_067_200_000  # 2024-01-01 00:00 UTC was a Monday
+HOUR_MS = 3_600_000
+
+
+def test_weekday_of_by_hand():
+    from autobot.research.strategies import weekday_of
+
+    assert weekday_of(0) == 3  # 1970-01-01 was a Thursday
+    assert weekday_of(MONDAY_2024) == 0
+    assert weekday_of(MONDAY_2024 + 6 * 86_400_000 + 23 * HOUR_MS) == 6  # Sunday 23:00
+
+
+def monday_drift(n=24 * 7 * 160, seed=5):
+    """Prices that rise only on Mondays (UTC) and are pure noise on other days. Returns (closes, times)."""
+    from autobot.research.strategies import weekday_of
+
+    rng, times, c = random.Random(seed), [MONDAY_2024 + i * HOUR_MS for i in range(n)], [3000.0]
+    for i in range(1, n):
+        drift = 0.0006 if weekday_of(times[i]) == 0 else 0.0
+        c.append(c[-1] * math.exp(drift + rng.gauss(0, 0.003)))
+    return c, times
+
+
+def test_weekday_season_learns_the_good_day_from_past_data_only():
+    from autobot.research.strategies import weekday_of, weekday_season
+
+    closes, times = monday_drift()
+    exp = weekday_season(closes, {"weeks": 26, "t_min": 2.0, "bars_per_year": HOURLY, "times": times})
+    assert exp[: 24 * 7 * 26 - 1] == [0.0] * (24 * 7 * 26 - 1)  # waits for 26 weeks of history
+    late = range(24 * 7 * 60, len(closes) - 1)
+    on_monday = [exp[i] for i in late if weekday_of(times[i + 1]) == 0]
+    assert sum(on_monday) / len(on_monday) > 0.95  # holds through Mondays...
+    assert sum(exp[i] for i in late) / len(late) < 0.2  # ...and is flat on most other days (Monday = 1/7)
+
+
+def test_lab_finds_a_planted_weekday_effect_and_uses_real_times():
+    closes, times = monday_drift()
+    fams = [family("buy_and_hold"), family("weekday_season")]
+    r = by_name(evaluate(closes, COST, HOURLY, families=fams, times=times))["weekday_season"]
+    assert r.verdict == "pass", r.reasons
+    assert all("times" not in p and "bars_per_year" not in p for p in r.chosen_params)
+    # Same prices but told the data starts on a Wednesday: the "Monday" rises now fall on Wednesdays,
+    # which still works, proving the real times are what the strategy uses.
+    shifted = [t + 2 * 86_400_000 for t in times]
+    r2 = by_name(evaluate(closes, COST, HOURLY, families=fams, times=shifted))["weekday_season"]
+    assert r2.verdict == "pass"
+    with pytest.raises(ValueError, match="same length"):
+        evaluate(closes, COST, HOURLY, families=fams, times=times[:-1])
+
+
+def test_rolling_max_by_hand():
+    from autobot.research.strategies import rolling_max
+
+    assert rolling_max([1, 3, 2, 5, 4, 1, 0], 3) == [1, 3, 3, 5, 5, 5, 4]
+
+
+def test_crash_rebound_buys_after_the_fall_and_sells_after_hold_bars():
+    from autobot.research.strategies import crash_rebound
+
+    closes = [100.0] * 10 + [95.0, 89.0, 88.0, 90.0, 92.0, 93.0, 94.0, 95.0]
+    exp = crash_rebound(closes, {"look": 5, "drop": 0.1, "hold": 3})
+    assert exp[10] == 0.0  # only -5%
+    assert exp[11:14] == [1.0, 1.0, 1.0]  # -11%: bought, held 3 bars
+    assert exp[14] == 0.0  # sold after 3 bars even though still below the old high
+
+
+def test_vol_regime_steps_aside_in_a_storm():
+    from autobot.research.strategies import vol_regime
+
+    rng, c = random.Random(9), [3000.0]
+    for i in range(3000):
+        c.append(c[-1] * math.exp(rng.gauss(0, 0.02 if 2000 <= i < 2200 else 0.003)))
+    exp = vol_regime(c, {"short": 24, "calm": 1.0})
+    assert sum(exp[1900:1999]) == 99  # calm: in
+    assert sum(exp[2050:2200]) == 0  # storm: out
+
+
+def test_chop_reversion_trades_a_choppy_market_and_skips_a_trend():
+    from autobot.research.strategies import chop_reversion
+
+    fams = [family("buy_and_hold"), family("chop_reversion")]
+    # 12000 bars: with 6000 there are too few trades for the luck check, even with no fees.
+    free = by_name(evaluate(mean_reverting(12000), 0.0, HOURLY, families=fams))["chop_reversion"]
+    assert free.verdict == "pass", free.reasons
+    up = [3000 * math.exp(0.001 * i) for i in range(2000)]  # a straight line: never choppy
+    assert sum(chop_reversion(up, {"n": 72, "er_max": 0.2, "z": 1.5})) == 0

@@ -160,6 +160,18 @@ to sit out choppy markets) and `squeeze_breakout` (buy an upside breakout only a
 quiet spell). The building blocks are all known; being a new combination is not evidence of an edge.
 Adding them also makes the luck check stricter for every strategy, because more variations were tried.
 
+After all four trend strategies failed on 3 years of BTC, four candidates were added that do **not**
+ask "has the price been going up?": `weekday_season` (hold only on days of the week that clearly made
+money over recent months, re-learned from past data every hour), `vol_regime` (hold only while the
+market is calmer than usual), `crash_rebound` (buy after a sharp fall from the recent high, sell after
+a fixed time) and `chop_reversion` (buy dips only while the market is choppy, the mirror image of
+`calm_trend`). Hour-of-day effects were not added: holding only certain hours means about one round
+trip a day, roughly 0.24% a day in fees, which no published hourly effect comes close to covering.
+
+First real result (2026-12-01, 4 years of OKX hourly data, tested on Dec 2024 to Dec 2026, 78
+variations in total): **none of the 13 passed on BTC or ETH.** The best new one, `weekday_season`,
+made +9.9% on ETH while holding lost 54%, but lost 9.5% on BTC and failed the luck check on both.
+
 How the lab itself was checked: on 20 synthetic random walks (no edge exists) it produced 0 false
 passes out of 100 verdicts; on synthetic trending data it found the momentum strategy in 9 of 10 cases;
 it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because

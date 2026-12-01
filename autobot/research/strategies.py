@@ -12,21 +12,29 @@ Sources for the ideas (not for parameters, which are tested here, not copied):
 - Moving-average crossover: the paper bot's current placeholder.
 - Efficiency ratio (how "straight" the price path is): Kaufman, "Trading Systems and Methods".
 - Volatility squeeze then breakout: a common chartist idea (e.g. Bollinger's "squeeze").
+- Day-of-week effects in crypto: e.g. Caporale & Plastun, "The day of the week effect in the
+  cryptocurrency market", Finance Research Letters 2019 (weak and unstable, so it is learned from
+  recent history here, not hard-coded).
+- Staying out of turbulent markets: Moreira & Muir 2017 (above); volatility clustering (Engle 1982).
+- Overreaction after big falls: De Bondt & Thaler, "Does the Stock Market Overreact?", JF 1985.
 
-The three "candidate" strategies at the bottom (trend_vote, calm_trend, squeeze_breakout) are this
-project's own combinations of those building blocks. Honest note: none of the pieces is new, and a
+The "candidate" strategies at the bottom (trend_vote, calm_trend, squeeze_breakout, then the
+non-trend group weekday_season, vol_regime, crash_rebound, chop_reversion) are this project's own
+combinations of those building blocks. Honest note: none of the pieces is new, and a
 new combination is not the same as an edge. They only earn a place in the bot if the lab passes them.
 """
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from itertools import product
 from typing import Any
 
 REBALANCE_BAND = 0.1
+DAY_MS = 86_400_000
 
 Signal = Callable[[list[float], dict[str, Any]], list[float]]
 
@@ -204,6 +212,163 @@ def squeeze_breakout(closes: list[float], p: dict[str, Any]) -> list[float]:
     return out
 
 
+# --- non-trend candidates ---------------------------------------------------------------
+# The four trend strategies (tsmom, vol_trend, donchian, calm_trend) all failed on BTC and were
+# retired, so the strategies below deliberately do NOT ask "has the price been going up?".
+
+
+def bar_times(closes: list[float], p: dict[str, Any]) -> list[int]:
+    """The start time of every bar in milliseconds since 1970 (UTC).
+
+    The lab passes the real candle times in p["times"]. Without them (e.g. in tests), it pretends the
+    bars are evenly spaced starting on 1970-01-01, using p["bars_per_year"] to know the bar length.
+    """
+    times = p.get("times")
+    if times is not None:
+        if len(times) != len(closes):
+            raise ValueError("times and closes must be the same length")
+        return list(times)
+    bar_ms = round(365 * DAY_MS / p["bars_per_year"])
+    return [i * bar_ms for i in range(len(closes))]
+
+
+def weekday_of(ts_ms: int) -> int:
+    """Day of the week for a time in milliseconds: 0 = Monday ... 6 = Sunday (UTC).
+
+    Day 0 of 1970 was a Thursday, which is why 3 is added.
+    """
+    return (ts_ms // DAY_MS + 3) % 7
+
+
+def weekday_season(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 4 (calendar): hold only on days of the week that clearly made money over the last `weeks` weeks.
+
+    "Clearly" = that day's average hourly return is at least `t_min` standard errors above zero
+    (a t-statistic). Without this, about half of the days would look good by pure chance.
+    Example: if over the past year Mondays clearly rose, hold from Monday 00:00 to 23:59 UTC, flat
+    otherwise. The good days are re-learned every bar from past data only, so a fading pattern is dropped.
+    Why it might work: crypto trading activity has a weekly rhythm (weekends are thinner).
+    Why it might not: published day-of-week effects in crypto are weak and come and go.
+    """
+    times = bar_times(closes, p)
+    window_ms, t_min = p["weeks"] * 7 * DAY_MS, p["t_min"]
+    bar_ms = round(365 * DAY_MS / p["bars_per_year"])
+    sums, squares, counts = [0.0] * 7, [0.0] * 7, [0] * 7
+    recent: deque[tuple[int, int, float]] = deque()  # (time, weekday, return) of bars inside the window
+    out = []
+    for i in range(len(closes)):
+        if i > 0:
+            # The move from bar i-1's close to bar i's close happened during bar i.
+            r, wd = math.log(closes[i] / closes[i - 1]), weekday_of(times[i])
+            recent.append((times[i], wd, r))
+            sums[wd] += r
+            squares[wd] += r * r
+            counts[wd] += 1
+        while recent and recent[0][0] <= times[i] - window_ms:
+            _, wd_old, r_old = recent.popleft()
+            sums[wd_old] -= r_old
+            squares[wd_old] -= r_old * r_old
+            counts[wd_old] -= 1
+        enough_history = times[i] - times[0] >= window_ms
+        day = weekday_of(times[i] + bar_ms)  # the day the NEXT bar falls on (a time, not a price)
+        out.append(1.0 if enough_history and day_t_stat(sums[day], squares[day], counts[day]) > t_min else 0.0)
+    return out
+
+
+def day_t_stat(total: float, squares: float, count: int) -> float:
+    """How many standard errors the average return is above zero (0 if there is too little data)."""
+    if count < 10:
+        return 0.0
+    mean = total / count
+    var = (squares - count * mean * mean) / (count - 1)
+    return mean / math.sqrt(var / count) if var > 0 else 0.0
+
+
+def vol_regime(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 5 (risk regime): hold only while the market is calmer than usual; step aside in storms.
+
+    "Calm" = wobble over the last `short` bars below `calm` times the wobble over the last 30 days.
+    To avoid flipping in and out (and paying fees each time), it only leaves once the wobble is 25%
+    above that line. It ignores whether prices went up or down.
+    Why it might work: big crashes tend to happen in already-stormy markets (volatility clusters).
+    Why it might not: you also miss the sharp rebounds, which happen in stormy markets too.
+    """
+    short, calm = p["short"], p["calm"]
+    lr = log_returns(closes)
+    sv, lv = rolling_std(lr, short), rolling_std(lr, 720)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        s, long_ = sv[i], lv[i]
+        if s is not None and long_ is not None and long_ > 0:
+            ratio = s / long_
+            if pos == 0.0 and ratio < calm:
+                pos = 1.0
+            elif pos == 1.0 and ratio > calm * 1.25:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def rolling_max(xs: list[float], n: int) -> list[float]:
+    """Highest value over the last `n` items, including the current one (fast, using a queue)."""
+    q: deque[int] = deque()  # positions of candidates for the maximum, highest value first
+    out = []
+    for i, x in enumerate(xs):
+        while q and xs[q[-1]] <= x:
+            q.pop()
+        q.append(i)
+        if q[0] <= i - n:
+            q.popleft()
+        out.append(xs[q[0]])
+    return out
+
+
+def crash_rebound(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 6 (contrarian): after a fall of `drop` (e.g. 10%) from the high of the last `look` bars,
+    buy and hold for exactly `hold` bars, then sell, whatever happens.
+
+    Why it might work: panics overshoot, and forced sellers (liquidations) push prices below fair value.
+    Why it might not: sometimes a crash is the start of a much bigger fall ("catching a falling knife").
+    """
+    look, drop, hold = p["look"], p["drop"], p["hold"]
+    high = rolling_max(closes, look)
+    out, pos, held = [], 0.0, 0
+    for i in range(len(closes)):
+        if pos == 1.0:
+            held += 1
+            if held >= hold:
+                pos, held = 0.0, 0
+        elif i >= look and closes[i] <= (1 - drop) * high[i]:
+            pos, held = 1.0, 0
+        out.append(pos)
+    return out
+
+
+def chop_reversion(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Candidate 7 (regime + reversal): buy dips, but ONLY when the market is choppy.
+
+    Choppy = efficiency ratio over `n` bars below `er_max` (price zig-zags instead of going somewhere).
+    Buy when price is `z` standard deviations below its `n`-bar average; sell when it is back at the
+    average, or when the market stops being choppy (a real trend may be starting: cut the loss).
+    Why it might work: it is the mirror image of calm_trend, trading the choppy spells trend rules lose in.
+    Why it might not: plain mean_reversion already failed; the choppy filter may not be enough.
+    """
+    n, er_max, z_in = p["n"], p["er_max"], p["z"]
+    er = efficiency_ratio(closes, n)
+    mean, std = rolling_mean(closes, n), rolling_std(closes, n)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        e, m, s = er[i], mean[i], std[i]
+        if e is not None and m is not None and s is not None and s > 0:
+            z = (closes[i] - m) / s
+            if pos == 0.0 and e < er_max and z < -z_in:
+                pos = 1.0
+            elif pos == 1.0 and (z >= 0 or e > 2 * er_max):
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
 @dataclass(frozen=True)
 class Family:
     """One type of strategy plus the settings to try for it."""
@@ -213,6 +378,7 @@ class Family:
     grid: dict[str, list[Any]]
     idea: str
     benchmark: bool = False
+    needs_bar_length: bool = False  # True if the strategy needs to know how long one bar is
 
     def configs(self, bars_per_year: float) -> list[dict[str, Any]]:
         """Every combination of settings to try, e.g. fast=5 slow=50, fast=5 slow=100, ..."""
@@ -222,7 +388,7 @@ class Family:
             cfg = dict(zip(keys, values))
             if self.name == "sma_cross" and cfg["fast"] >= cfg["slow"]:
                 continue
-            if self.name == "vol_trend":
+            if self.needs_bar_length:
                 cfg["bars_per_year"] = bars_per_year
             out.append(cfg)
         return out or [{}]
@@ -238,6 +404,7 @@ FAMILIES: list[Family] = [
         vol_trend,
         {"lookback": [72, 168, 336], "vol_window": [24, 168], "target_vol": [0.3, 0.5]},
         "Momentum, volatility-scaled (Moreira & Muir 2017).",
+        needs_bar_length=True,
     ),
     Family("donchian", donchian, {"n": [24, 72, 168, 336]}, "Channel breakout trend following."),
     Family("mean_reversion", mean_reversion, {"window": [24, 72], "z": [1.5, 2.0, 2.5]}, "Short-term reversal."),
@@ -259,6 +426,32 @@ FAMILIES: list[Family] = [
         squeeze_breakout,
         {"n": [24, 72], "squeeze": [0.6, 0.8]},
         "Candidate: buy an upside breakout that follows an unusually quiet spell.",
+    ),
+    # --- non-trend candidates (added after all four trend strategies failed on BTC) ---
+    Family(
+        "weekday_season",
+        weekday_season,
+        {"weeks": [26, 52, 104], "t_min": [1.0, 2.0]},
+        "Candidate: hold only on the days of the week that clearly made money recently.",
+        needs_bar_length=True,
+    ),
+    Family(
+        "vol_regime",
+        vol_regime,
+        {"short": [24, 72], "calm": [0.8, 1.0]},
+        "Candidate: hold only while the market is calmer than usual.",
+    ),
+    Family(
+        "crash_rebound",
+        crash_rebound,
+        {"look": [72, 168], "drop": [0.1, 0.15], "hold": [72, 168]},
+        "Candidate: buy after a sharp fall from the recent high, sell after a fixed time.",
+    ),
+    Family(
+        "chop_reversion",
+        chop_reversion,
+        {"n": [72, 168], "er_max": [0.1, 0.2], "z": [1.5, 2.0]},
+        "Candidate: buy dips only in choppy markets; leave if a trend starts.",
     ),
 ]
 

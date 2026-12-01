@@ -133,11 +133,13 @@ def evaluate(
     data_id: str = "adhoc",
     criteria: Criteria | None = None,
     families: list[Family] | None = None,
+    times: list[int] | None = None,
 ) -> LabResult:
     """Judge every strategy type on unseen data and give each a pass/fail with reasons.
 
     Steps: try all settings, pick the best using only earlier data, test on the next window,
     repeat for each window, then apply the pass rules in Criteria.
+    `times` (candle start times in ms) lets calendar strategies know the real day of the week.
     """
     c = criteria or Criteria()
     fams = families or FAMILIES
@@ -148,9 +150,13 @@ def evaluate(
     # Every variation of every family counts as a trial for the luck check.
     exposures: dict[str, list[tuple[dict[str, Any], list[float]]]] = {}
     n_trials = 0
+    if times is not None and len(times) != n:
+        raise ValueError("times and closes must be the same length")
     for f in fams:
         rows = []
         for cfg in f.configs(bars_per_year):
+            if f.needs_bar_length and times is not None:
+                cfg = {**cfg, "times": times}
             exp = f.signal(closes, cfg)
             rows.append((cfg, exp))
             n_trials += 0 if f.benchmark else 1
@@ -168,7 +174,7 @@ def evaluate(
         is_sharpes: list[float] = []
         for lo, hi in bounds:
             best = max(rows, key=lambda r: backtest(closes, r[1], cost_rate, bars_per_year, 0, lo).sharpe)
-            chosen.append({k: v for k, v in best[0].items() if k != "bars_per_year"})
+            chosen.append({k: v for k, v in best[0].items() if k not in ("bars_per_year", "times")})
             is_sharpes.append(backtest(closes, best[1], cost_rate, bars_per_year, 0, lo).sharpe)
             stitched[lo:hi] = best[1][lo:hi]
         net, gross, trades, cost, avg_exp = strategy_returns(closes, stitched, cost_rate, oos_start, n)
@@ -317,11 +323,12 @@ def run_and_log(
     criteria: Criteria | None = None,
     force: bool = False,
     families: list[Family] | None = None,
+    times: list[int] | None = None,
 ) -> LabResult:
     """Evaluate the families (all of them unless a shortlist is given), log each result,
     and mark ones already tested on the same data as skipped."""
     c = criteria or Criteria()
-    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families)
+    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families, times)
     for r in result.results:
         chash = config_hash(next(f for f in FAMILIES if f.name == r.family), c, cost_rate)
         if not force and log.seen(data_id, r.family, chash):
