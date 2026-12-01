@@ -24,6 +24,13 @@ Sources for the ideas (not for parameters, which are tested here, not copied):
 - Relative strength: Jegadeesh & Titman, "Returns to Buying Winners and Selling Losers", JF 1993.
 - Lead-lag between markets: Lo & MacKinlay, "When Are Contrarian Profits Due to Stock Market
   Overreaction?", RFS 1990 (big assets' moves show up later in smaller ones).
+- Realized skewness: Amaya, Christoffersen, Jacobs & Vasquez, "Does realized skewness predict the
+  cross-section of equity returns?", JFE 2015.
+- Lottery-like spikes ("MAX"): Bali, Cakici & Whitelaw, "Maxing out", JFE 2011.
+- Anchoring to the 52-week high: George & Hwang, "The 52-Week High and Momentum Investing", JF 2004.
+- Round-number barriers: Aggarwal & Lucey, "Psychological barriers in gold prices?", RFE 2007.
+- Close location value (where a bar closes inside its range): Chaikin's accumulation/distribution.
+- CME bitcoin futures weekend gaps: trader folklore, NOT an academic result (tested, not trusted).
 
 The "candidate" strategies at the bottom (trend_vote, calm_trend, squeeze_breakout, then the
 non-trend group weekday_season, vol_regime, crash_rebound, chop_reversion) are this project's own
@@ -626,6 +633,306 @@ def deep_value(closes: list[float], p: dict[str, Any]) -> list[float]:
     return out
 
 
+# --- round 4: ideas that use new information --------------------------------------------------
+# Inside-the-bar highs and lows, the shape of recent returns (skew, spikes, autocorrelation),
+# psychological price levels, the weekend futures gap, and how BTC and ETH move together.
+
+
+def bar_high_low(closes: list[float], p: dict[str, Any]) -> tuple[list[float], list[float]]:
+    """Each bar's highest and lowest price, handed over by the lab, checked to line up with `closes`."""
+    high, low = p["highs"], p["lows"]
+    if not len(high) == len(low) == len(closes):
+        raise ValueError("highs and lows must be the same length as closes")
+    return list(high), list(low)
+
+
+def hold_for(triggers: list[bool], hold: int) -> list[float]:
+    """Turn buy signals into positions: after each signal, hold for `hold` bars, then sell.
+
+    Signals that arrive while already holding are ignored (the clock is not restarted).
+    """
+    out, pos, held = [], 0.0, 0
+    for t in triggers:
+        if pos == 1.0:
+            held += 1
+            if held >= hold:
+                pos, held = 0.0, 0
+        elif t:
+            pos, held = 1.0, 0
+        out.append(pos)
+    return out
+
+
+def lower_wick_reversal(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 1 (bar shape): an hour that plunged `k` times the usual move below the last close
+    but then closed in the top 30% of its range (a long lower "wick"): buy and hold `hold` hours.
+
+    Why it might work: buyers stepped in hard during the hour, so the low was rejected.
+    Why it might not: candlestick patterns rarely survive careful testing.
+    """
+    high, low = bar_high_low(closes, p)
+    k, hold = p["k"], p["hold"]
+    usual = rolling_std(log_returns(closes), 168)
+    triggers = []
+    for i in range(len(closes)):
+        u = usual[i - 1] if i > 0 else None
+        rng = high[i] - low[i]
+        ok = u is not None and u > 0 and rng > 0
+        triggers.append(ok and math.log(low[i] / closes[i - 1]) < -k * (u or 0) and (closes[i] - low[i]) / rng > 0.7)
+    return hold_for(triggers, hold)
+
+
+def close_strength(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 2 (bar shape): hold while bars have been closing near their highs on average.
+
+    Close location value per bar: +1 = closed at the high, -1 = at the low. Average over `n` bars;
+    buy above `level`, sell below 0.
+    Why it might work: closing strong again and again suggests steady buying (accumulation).
+    Why it might not: without trading volume this is only a rough stand-in for buying pressure.
+    """
+    high, low = bar_high_low(closes, p)
+    n, level = p["n"], p["level"]
+    clv = [((c - lo) - (hi - c)) / (hi - lo) if hi > lo else 0.0 for c, hi, lo in zip(closes, high, low)]
+    avg = rolling_mean(clv, n)
+    out, pos = [], 0.0
+    for a in avg:
+        if a is not None:
+            if pos == 0.0 and a > level:
+                pos = 1.0
+            elif pos == 1.0 and a < 0:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def rolling_skew(xs: list[float], n: int) -> list[float | None]:
+    """How lopsided the last `n` values were: negative = a few big drops, positive = a few big jumps."""
+    p1, p2, p3 = _prefix(xs), _prefix([x * x for x in xs]), _prefix([x**3 for x in xs])
+    out: list[float | None] = []
+    for i in range(len(xs)):
+        if i + 1 < n:
+            out.append(None)
+            continue
+        m1 = (p1[i + 1] - p1[i + 1 - n]) / n
+        m2 = (p2[i + 1] - p2[i + 1 - n]) / n
+        m3 = (p3[i + 1] - p3[i + 1 - n]) / n
+        var = m2 - m1 * m1
+        out.append((m3 - 3 * m1 * m2 + 2 * m1**3) / var**1.5 if var > 1e-18 else 0.0)
+    return out
+
+
+def realized_skew(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 3 (return shape): hold while recent hourly returns were lopsided to the downside
+    (skew below -`level`), i.e. after a few sharp drops; sell when the skew turns positive.
+
+    Why it might work: in stocks, assets with negative skew earned more later (a reward for crash risk).
+    Why it might not: shown across many stocks at once, not for one coin over time.
+    """
+    n, level = p["n"], p["level"]
+    sk = rolling_skew(log_returns(closes), n)
+    out, pos = [], 0.0
+    for v in sk:
+        if v is not None:
+            if pos == 0.0 and v < -level:
+                pos = 1.0
+            elif pos == 1.0 and v > 0:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def max_effect(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 4 (lottery spikes): hold, except for `n` bars after an hour that jumped more than
+    `k` times the usual move (sit out after a spike).
+
+    Why it might work: in stocks, a recent extreme up-move ("lottery" excitement) predicted weak returns.
+    Why it might not: it is invested most of the time, so in a falling market it still loses.
+    """
+    n, k = p["n"], p["k"]
+    lr = log_returns(closes)
+    usual = rolling_std(lr, 168)
+    out, since_spike = [], n
+    for i in range(len(closes)):
+        u = usual[i - 1] if i > 0 else None
+        if u is not None and u > 0 and lr[i] > k * u:
+            since_spike = 0
+        else:
+            since_spike += 1
+        out.append(1.0 if u is not None and since_spike >= n else 0.0)
+    return out
+
+
+def near_year_high(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 5 (anchoring): hold while the price is within `near` (e.g. 10%) of its 1-year high.
+
+    Why it might work: traders anchor on the old high and are slow to believe a break above it.
+    Why it might not: it behaves like trend following, which already failed here.
+    """
+    near = p["near"]
+    year = round(p["bars_per_year"])
+    top = rolling_max(closes, year)
+    return [1.0 if i >= year and c >= (1 - near) * top[i] else 0.0 for i, c in enumerate(closes)]
+
+
+def round_level(price: float) -> float:
+    """The size of a "round number" step near this price: the largest 1, 2 or 5 x 10^n that is at most 5%
+    of the price. Examples: 2,000 for 96,000; 100 for 3,700; 500 for 16,955; 5 for 150.
+    """
+    limit = 0.05 * price
+    power = 10 ** math.floor(math.log10(limit))
+    return max(m * power for m in (1, 2, 5) if m * power <= limit)
+
+
+def round_number(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 6 (psychological levels): when the price closes above a round number it was below
+    an hour ago (e.g. crosses 100,000), buy and hold `hold` hours.
+
+    Why it might work: orders cluster at round numbers; once cleared, there may be less selling above.
+    Why it might not: the evidence is from gold and stock indexes, and is weak there too.
+    """
+    hold = p["hold"]
+    triggers = [False]
+    for i in range(1, len(closes)):
+        step = round_level(closes[i - 1])
+        triggers.append(math.floor(closes[i] / step) > math.floor(closes[i - 1] / step))
+    return hold_for(triggers, hold)
+
+
+def vol_spillover(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 7 (contagion): hold, but step aside while the OTHER coin is unusually stormy
+    (its `short`-bar wobble above `k` times its 30-day wobble).
+
+    Why it might work: panics often hit one coin first and spread to the other.
+    Why it might not: invested most of the time, so in a falling market it still loses.
+    """
+    short, k = p["short"], p["k"]
+    olr = log_returns(other_prices(closes, p))
+    sv, lv = rolling_std(olr, short), rolling_std(olr, 720)
+    out = []
+    for s_, l_ in zip(sv, lv):
+        stormy = s_ is not None and l_ is not None and l_ > 0 and s_ > k * l_
+        out.append(0.0 if l_ is None or stormy else 1.0)
+    return out
+
+
+def rolling_autocorr(xs: list[float], n: int) -> list[float | None]:
+    """How much each value tends to repeat the previous one over the last `n`: +1 = keeps going,
+    -1 = keeps reversing, 0 = no pattern."""
+    a, b = xs[1:], xs[:-1]  # pairs (this hour, previous hour)
+    pa, pb = _prefix(a), _prefix(b)
+    pab, paa, pbb = _prefix([x * y for x, y in zip(a, b)]), _prefix([x * x for x in a]), _prefix([y * y for y in b])
+    out: list[float | None] = [None]
+    for j in range(len(a)):
+        if j + 1 < n:
+            out.append(None)
+            continue
+        sa, sb = pa[j + 1] - pa[j + 1 - n], pb[j + 1] - pb[j + 1 - n]
+        cov = (pab[j + 1] - pab[j + 1 - n]) - sa * sb / n
+        va = (paa[j + 1] - paa[j + 1 - n]) - sa * sa / n
+        vb = (pbb[j + 1] - pbb[j + 1 - n]) - sb * sb / n
+        out.append(cov / math.sqrt(va * vb) if va > 0 and vb > 0 else 0.0)
+    return out
+
+
+def autocorr_switch(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 8 (adaptive): measure whether hourly moves have lately tended to continue or reverse
+    (autocorrelation over `n` hours). If they reverse (below -`level`), buy after a down hour; if they
+    continue (above +`level`), buy after an up hour. Hold 3 hours either way.
+
+    Why it might work: it picks the rule that has been working instead of guessing.
+    Why it might not: hourly patterns this small are usually smaller than the 0.24% round-trip fee.
+    """
+    n, level = p["n"], p["level"]
+    lr = log_returns(closes)
+    ac = rolling_autocorr(lr, n)
+    triggers = []
+    for i in range(len(closes)):
+        a = ac[i]
+        triggers.append(a is not None and ((a < -level and lr[i] < 0) or (a > level and lr[i] > 0)))
+    return hold_for(triggers, 3)
+
+
+def vol_decay(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 9 (after the storm): once a volatility spike (24-hour wobble above `spike` times the
+    30-day wobble) has calmed back down to normal, buy and hold `hold` hours.
+
+    Why it might work: after panics, prices often recover once the selling is exhausted.
+    Why it might not: calm can return at a lower price and stay there.
+    """
+    spike, hold = p["spike"], p["hold"]
+    lr = log_returns(closes)
+    sv, lv = rolling_std(lr, 24), rolling_std(lr, 720)
+    triggers, stormy = [], False
+    for s_, l_ in zip(sv, lv):
+        fire = False
+        if s_ is not None and l_ is not None and l_ > 0:
+            ratio = s_ / l_
+            if ratio > spike:
+                stormy = True
+            elif stormy and ratio < 1.0:
+                stormy, fire = False, True
+        triggers.append(fire)
+    return hold_for(triggers, hold)
+
+
+def residual_reversion(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 10 (short-term pairs): strip out the part of this coin's moves explained by the
+    other coin (using a 30-day beta). If what is left fell more than `z` normal amounts over the last
+    `k` hours, buy and hold `k` hours.
+
+    Example: BTC flat, ETH -3% in 6 hours when it normally moves 1x BTC: an ETH-only drop, may bounce.
+    Why it might work: coin-specific drops not shared by the market are often overreactions.
+    Why it might not: unlike a real pairs trade we cannot short the other coin, so market moves still hit.
+    """
+    k, z = p["k"], p["z"]
+    r, o = log_returns(closes), log_returns(other_prices(closes, p))
+    w = 720
+    pr, po, pro, poo = _prefix(r), _prefix(o), _prefix([a * b for a, b in zip(r, o)]), _prefix([b * b for b in o])
+    resid = [0.0] * len(closes)
+    for i in range(len(closes)):
+        if i >= w:
+            # beta from the 720 hours BEFORE this one, so this hour's move is not used to explain itself
+            sr, so = pr[i] - pr[i - w], po[i] - po[i - w]
+            cov, var = (pro[i] - pro[i - w]) - sr * so / w, (poo[i] - poo[i - w]) - so * so / w
+            beta = cov / var if var > 0 else 1.0
+            resid[i] = r[i] - beta * o[i]
+    rs = rolling_std(resid, w)
+    pres = _prefix(resid)
+    triggers = []
+    for i in range(len(closes)):
+        sd = rs[i - 1] if i > 0 else None
+        ok = i >= 2 * w and sd is not None and sd > 0
+        triggers.append(ok and (pres[i + 1] - pres[i + 1 - k]) < -z * (sd or 0) * math.sqrt(k))
+    return hold_for(triggers, k)
+
+
+def cme_gap_fill(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Round 4, idea 11 (weekend futures gap): CME bitcoin futures close on Friday 21:00 UTC and reopen
+    on Sunday 22:00 UTC (23:00 in northern winter; 22:00 is used here). If at the reopen the price is more
+    than `gap` below Friday's close, buy and hold until it is back to Friday's close, or `hold` hours pass.
+
+    Why it might work: a popular trader belief is that "CME gaps get filled"; if enough people act on it...
+    Why it might not: it is folklore, not research, and the timing ignores daylight saving.
+    """
+    times = bar_times(closes, p)
+    gap, hold = p["gap"], p["hold"]
+    out, pos, held, friday_close, target = [], 0.0, 0, None, 0.0
+    for i in range(len(closes)):
+        t = time.gmtime(times[i] // 1000)  # the start of this bar; its close is one hour later
+        if t.tm_wday == 4 and t.tm_hour == 20:  # bar 20:00-21:00 on Friday closes at CME close
+            friday_close = closes[i]
+        if pos == 1.0:
+            held += 1
+            if held >= hold or closes[i] >= target:
+                pos, held = 0.0, 0
+        elif t.tm_wday == 6 and t.tm_hour == 21 and friday_close is not None:  # closes at Sunday 22:00
+            if closes[i] < (1 - gap) * friday_close:
+                pos, held, target = 1.0, 0, friday_close
+            friday_close = None
+        out.append(pos)
+    return out
+
+
 @dataclass(frozen=True)
 class Family:
     """One type of strategy plus the settings to try for it."""
@@ -637,6 +944,7 @@ class Family:
     benchmark: bool = False
     needs_bar_length: bool = False  # True if the strategy needs to know how long one bar is
     needs_other: bool = False  # True if it compares two markets (the lab skips it without a second market)
+    needs_high_low: bool = False  # True if it looks at each bar's high and low, not just the close
 
     def configs(self, bars_per_year: float) -> list[dict[str, Any]]:
         """Every combination of settings to try, e.g. fast=5 slow=50, fast=5 slow=100, ..."""
@@ -776,6 +1084,79 @@ FAMILIES: list[Family] = [
         deep_value,
         {"gap": [0.2, 0.3], "ma": [2400, 4800]},
         "Idea: buy far below the 100- or 200-day average, sell back at it.",
+    ),
+    # --- round 4: new information (bar highs/lows, return shape, price levels, weekend gap, two coins) ---
+    Family(
+        "lower_wick_reversal",
+        lower_wick_reversal,
+        {"k": [3, 4], "hold": [6, 24]},
+        "Idea: buy after an hour that plunged but closed near its high.",
+        needs_high_low=True,
+    ),
+    Family(
+        "close_strength",
+        close_strength,
+        {"n": [24, 72], "level": [0.1, 0.2]},
+        "Idea: hold while bars keep closing near their highs.",
+        needs_high_low=True,
+    ),
+    Family(
+        "realized_skew",
+        realized_skew,
+        {"n": [168, 720], "level": [0.0, 0.5]},
+        "Idea: hold after recent returns were lopsided to the downside.",
+    ),
+    Family(
+        "max_effect",
+        max_effect,
+        {"n": [72, 168], "k": [4, 6]},
+        "Idea: hold, but sit out after a sudden spike up.",
+    ),
+    Family(
+        "near_year_high",
+        near_year_high,
+        {"near": [0.1, 0.2]},
+        "Idea: hold while near the 1-year high (anchoring).",
+        needs_bar_length=True,
+    ),
+    Family(
+        "round_number",
+        round_number,
+        {"hold": [24, 72]},
+        "Idea: buy when price crosses above a round number.",
+    ),
+    Family(
+        "vol_spillover",
+        vol_spillover,
+        {"short": [24, 72], "k": [1.5, 2.0]},
+        "Idea: step aside while the other coin is stormy.",
+        needs_other=True,
+    ),
+    Family(
+        "autocorr_switch",
+        autocorr_switch,
+        {"n": [168, 720], "level": [0.05, 0.1]},
+        "Idea: follow or fade the last hour, whichever has been working.",
+    ),
+    Family(
+        "vol_decay",
+        vol_decay,
+        {"spike": [1.5, 2.0], "hold": [72, 168]},
+        "Idea: buy once a volatility spike has calmed down.",
+    ),
+    Family(
+        "residual_reversion",
+        residual_reversion,
+        {"k": [6, 24], "z": [1.5, 2.0]},
+        "Idea: buy a coin-specific drop not shared by the other coin.",
+        needs_other=True,
+    ),
+    Family(
+        "cme_gap_fill",
+        cme_gap_fill,
+        {"gap": [0.01, 0.02], "hold": [24, 72]},
+        "Idea: buy a weekend gap down versus the CME Friday close (folklore).",
+        needs_bar_length=True,
     ),
 ]
 

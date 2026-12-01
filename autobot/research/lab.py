@@ -27,7 +27,8 @@ from .strategies import FAMILIES, Family
 
 LAB_VERSION = "1"  # bump when evaluation logic changes, so old results are not treated as repeats
 EULER_GAMMA = 0.5772156649
-HIDDEN_SETTINGS = ("bars_per_year", "times", "other")  # data handed to a strategy, not settings it chose
+# Data handed to a strategy by the lab, not settings it chose (so they are left out of reports).
+HIDDEN_SETTINGS = ("bars_per_year", "times", "other", "highs", "lows")
 N01 = NormalDist()
 
 
@@ -152,6 +153,8 @@ def evaluate(
     families: list[Family] | None = None,
     times: list[int] | None = None,
     other: list[float] | None = None,
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
 ) -> LabResult:
     """Judge every strategy type on unseen data and give each a pass/fail with reasons.
 
@@ -160,9 +163,15 @@ def evaluate(
     `times` (candle start times in ms) lets calendar strategies know the real day of the week.
     `other` (closing prices of a second market at the same times, e.g. BTC when testing ETH) is
     needed by the strategies that compare two markets; without it those strategies are left out.
+    `highs` / `lows` (each bar's highest and lowest price) are needed by the strategies that look
+    inside a bar (e.g. a long lower wick); without them those strategies are left out too.
     """
     c = criteria or Criteria()
-    fams = [f for f in (families or FAMILIES) if other is not None or not f.needs_other]
+    fams = [
+        f
+        for f in (families or FAMILIES)
+        if (other is not None or not f.needs_other) and (highs is not None or not f.needs_high_low)
+    ]
     n = len(closes)
     bounds = fold_bounds(n, c)
     oos_start = bounds[0][0]
@@ -174,6 +183,10 @@ def evaluate(
         raise ValueError("times and closes must be the same length")
     if other is not None and len(other) != n:
         raise ValueError("the other market's prices and closes must be the same length")
+    if (highs is None) != (lows is None) or (
+        highs is not None and lows is not None and not len(highs) == len(lows) == n
+    ):
+        raise ValueError("highs and lows must both be given, the same length as closes")
     for f in fams:
         rows = []
         for cfg in f.configs(bars_per_year):
@@ -181,6 +194,8 @@ def evaluate(
                 cfg = {**cfg, "times": times}
             if f.needs_other:
                 cfg = {**cfg, "other": other}
+            if f.needs_high_low:
+                cfg = {**cfg, "highs": highs, "lows": lows}
             exp = f.signal(closes, cfg)
             rows.append((cfg, exp))
             n_trials += 0 if f.benchmark else 1
@@ -350,11 +365,13 @@ def run_and_log(
     families: list[Family] | None = None,
     times: list[int] | None = None,
     other: list[float] | None = None,
+    highs: list[float] | None = None,
+    lows: list[float] | None = None,
 ) -> LabResult:
     """Evaluate the families (all of them unless a shortlist is given), log each result,
     and mark ones already tested on the same data as skipped."""
     c = criteria or Criteria()
-    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families, times, other)
+    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families, times, other, highs, lows)
     for r in result.results:
         chash = config_hash(next(f for f in FAMILIES if f.name == r.family), c, cost_rate)
         if not force and log.seen(data_id, r.family, chash):

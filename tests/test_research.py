@@ -57,6 +57,15 @@ def mean_reverting(n=6000, seed=4):
     return c
 
 
+def high_low(closes, seed=6):
+    """Made-up hourly highs and lows around each close (the high is never below the close, nor the low above)."""
+    rng = random.Random(seed)
+    return (
+        [c * (1 + abs(rng.gauss(0, 0.003))) for c in closes],
+        [c * (1 - abs(rng.gauss(0, 0.003))) for c in closes],
+    )
+
+
 def by_name(result):
     return {r.family: r for r in result.results}
 
@@ -76,20 +85,26 @@ def test_backtest_by_hand():
 @pytest.mark.parametrize("fam", [f for f in FAMILIES if not f.benchmark], ids=lambda f: f.name)
 def test_no_strategy_can_see_the_future(fam):
     """Changing future prices (of this market AND the other one) must not change any past decision."""
-    closes, other = trending(6000), trending(6000, seed=7)
-    altered = closes[:5000] + [c * 3 for c in closes[5000:]]
-    other_altered = other[:5000] + [c * 0.3 for c in other[5000:]]
+    n = 10000 if fam.name == "near_year_high" else 6000  # near_year_high needs a full year first
+    cut = n - 1000
+    closes, other = trending(n), trending(n, seed=7)
+    altered = closes[:cut] + [c * 3 for c in closes[cut:]]
+    other_altered = other[:cut] + [c * 0.3 for c in other[cut:]]
+    hl = high_low(closes)
+    hl_altered = (hl[0][:cut] + [h * 3.5 for h in hl[0][cut:]], hl[1][:cut] + [lo * 2 for lo in hl[1][cut:]])
     for cfg in fam.configs(HOURLY):
-        a = fam.signal(closes, {**cfg, "other": other})
-        b = fam.signal(altered, {**cfg, "other": other_altered})
-        assert a[:5000] == b[:5000], cfg
+        a = fam.signal(closes, {**cfg, "other": other, "highs": hl[0], "lows": hl[1]})
+        b = fam.signal(altered, {**cfg, "other": other_altered, "highs": hl_altered[0], "lows": hl_altered[1]})
+        assert a[:cut] == b[:cut], cfg
 
 
 def test_exposure_stays_between_0_and_1():
-    closes, other = random_walk(6000), random_walk(6000, seed=8)
+    closes, other = random_walk(10000), random_walk(10000, seed=8)
+    high, low = high_low(closes)
     for fam in FAMILIES:
         for cfg in fam.configs(HOURLY):
-            assert all(0.0 <= x <= 1.0 for x in fam.signal(closes, {**cfg, "other": other}))
+            exp = fam.signal(closes, {**cfg, "other": other, "highs": high, "lows": low})
+            assert len(exp) == len(closes) and all(0.0 <= x <= 1.0 for x in exp), fam.name
 
 
 # --- luck check -----------------------------------------------------------------
@@ -154,7 +169,8 @@ def test_run_log_skips_repeats_and_learns(tmp_path):
     assert not any(r.skipped for r in first.results)
     again = run_and_log(log, closes, COST, HOURLY, "rw-1")
     assert all(r.skipped for r in again.results)
-    assert len(log.rows()) == len([f for f in FAMILIES if not f.needs_other])  # no second market given
+    # no second market and no highs/lows given, so those strategies are left out
+    assert len(log.rows()) == len([f for f in FAMILIES if not f.needs_other and not f.needs_high_low])
     for i in (2, 3):
         run_and_log(log, random_walk(seed=10 + i), COST, HOURLY, f"rw-{i}")
     lessons = log.lessons()
@@ -542,3 +558,83 @@ def test_cli_compares_two_markets_and_shows_your_bar(tmp_path):
     assert "at least 5% after fees and 40% winning trades" in r.stdout
     r = run_cli(tmp_path, "run", "--inst", "ETH-USDT", "--other", "eth-usdt")
     assert r.returncode == 2 and "different market" in r.stderr
+
+
+# --- round 4 ----------------------------------------------------------------------------------
+
+
+def test_hold_for_and_round_level_by_hand():
+    from autobot.research.strategies import hold_for, round_level
+
+    assert hold_for([False, True, True, False, False, True, False], 2) == [0, 1, 1, 0, 0, 1, 1]
+    assert round_level(96_464.9) == 2000 and round_level(3701.88) == 100 and round_level(150.0) == 5
+    assert round_level(16_955.0) == 500  # always between 2% and 5% of the price
+
+
+def test_rolling_skew_and_autocorr_by_hand():
+    from autobot.research.strategies import rolling_autocorr, rolling_skew
+
+    assert rolling_skew([0.0, 0.0, 0.0, -9.0], 4)[-1] < -1  # one big drop = negative skew
+    assert rolling_skew([0.0, 0.0, 0.0, 9.0], 4)[-1] > 1
+    alt = [1.0, -1.0] * 20
+    assert rolling_autocorr(alt, 10)[-1] == pytest.approx(-1.0)  # always reverses
+    trend = [float(i) for i in range(40)]
+    assert rolling_autocorr(trend, 10)[-1] == pytest.approx(1.0)
+
+
+def test_lower_wick_reversal_by_hand():
+    from autobot.research.strategies import lower_wick_reversal
+
+    rng, c = random.Random(3), [100.0]
+    for _ in range(300):
+        c.append(c[-1] * math.exp(rng.gauss(0, 0.002)))
+    high, low = [x * 1.001 for x in c], [x * 0.999 for x in c]
+    c.append(c[-1] * 0.999)  # hour 301 closes nearly flat...
+    high.append(c[-2] * 1.0)
+    low.append(c[-2] * 0.95)  # ...after plunging 5% inside the hour: a long lower wick
+    c += [c[-1]] * 5
+    high += [x * 1.001 for x in c[-5:]]
+    low += [x * 0.999 for x in c[-5:]]
+    exp = lower_wick_reversal(c, {"k": 4, "hold": 3, "highs": high, "lows": low})
+    assert exp[300] == 0.0 and exp[301:304] == [1.0, 1.0, 1.0] and exp[304] == 0.0
+    # The same plunge that closes at the low is not a reversal:
+    c2 = c[:301] + [c[300] * 0.95] + c[302:]
+    assert lower_wick_reversal(c2, {"k": 4, "hold": 3, "highs": high, "lows": low})[301] == 0.0
+
+
+def test_cme_gap_fill_buys_a_weekend_gap_and_sells_when_filled():
+    from autobot.research.strategies import cme_gap_fill
+
+    friday_20 = MONDAY_2024 + 4 * 86_400_000 + 20 * HOUR_MS  # Fri 5 Jan 2024 20:00 UTC
+    times = [friday_20 + i * HOUR_MS for i in range(60)]
+    c = [100.0] + [97.0] * 49 + [98.0, 99.0, 100.5] + [100.5] * 7
+    exp = cme_gap_fill(c, {"gap": 0.02, "hold": 72, "bars_per_year": HOURLY, "times": times})
+    sunday_21 = 49  # Fri 20:00 + 49 h = Sun 21:00, the bar that closes at the CME reopen
+    assert exp[sunday_21 - 1] == 0.0 and exp[sunday_21] == 1.0  # 3% below Friday's close: buy
+    assert exp[51] == 1.0 and exp[52] == 0.0  # back above Friday's 100: gap filled, sell
+    assert cme_gap_fill(c, {"gap": 0.05, "hold": 72, "bars_per_year": HOURLY, "times": times}) == [0.0] * 60
+
+
+def test_residual_reversion_finds_a_coin_specific_overreaction():
+    rng = random.Random(61)
+    market, a, b, gap = 0.0, [], [], 0.0
+    for _ in range(9000):
+        m = rng.gauss(0, 0.001)
+        market += m
+        gap = 0.85 * gap + rng.gauss(0, 0.004)  # coin A's own moves fade within hours
+        a.append(3000 * math.exp(market + gap))
+        b.append(3000 * math.exp(market))
+    fams = [family("buy_and_hold"), family("residual_reversion")]
+    r = by_name(evaluate(a, 0.0, HOURLY, families=fams, other=b))["residual_reversion"]
+    assert r.verdict == "pass", r.reasons
+
+
+def test_high_low_strategies_need_highs_and_lows():
+    closes = random_walk(seed=71)
+    names = {r.family for r in evaluate(closes, COST, HOURLY).results}
+    assert "lower_wick_reversal" not in names and "close_strength" not in names
+    high, low = high_low(closes)
+    names = {r.family for r in evaluate(closes, COST, HOURLY, highs=high, lows=low).results}
+    assert {"lower_wick_reversal", "close_strength"} <= names
+    with pytest.raises(ValueError, match="highs and lows"):
+        evaluate(closes, COST, HOURLY, highs=high, lows=None)

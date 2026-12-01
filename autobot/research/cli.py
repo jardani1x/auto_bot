@@ -178,6 +178,8 @@ def main(s: Settings, args: argparse.Namespace) -> int:
                 families=families,
                 times=[c.ts for c in candles],
                 other=other_closes,
+                highs=[c.high for c in candles],
+                lows=[c.low for c in candles],
             )
         except ValueError as exc:
             print(f"FAILED: {exc}", file=sys.stderr)

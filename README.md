@@ -186,6 +186,19 @@ autobot research run --inst ETH-USDT --other BTC-USDT   # all strategies, incl. 
 autobot research run --inst BTC-USDT --other ETH-USDT
 ```
 
+Round 4 (2026-12-01): eleven ideas that use information the earlier ones ignored (each hour's high and
+low, the shape of recent returns, round-number prices, the weekend CME futures gap, how BTC and ETH
+move together). 158 variations in total; **still no strategy passed the lab.** Two cleared your bar on
+both coins, and were then checked further:
+
+- `cme_gap_fill` (BTC +20%, ETH +40%, 73-74% wins) lost money with every setting in 2022-2024, and
+  running the same rule at the other 167 hours of the week put the real CME time only around 40th.
+  Read: a weekend dip-buy that happened to suit 2025-2026, not a CME effect.
+- `lower_wick_reversal` with a 24-hour hold (BTC +18%, ETH +12%, 57-62% wins) made money in both
+  halves of the 4 years on both coins, and the same plunge WITHOUT the wick lost 48% (BTC) and 71% (ETH)
+  in the second half. This is the most consistent result so far, but with 10-36 trades per half and a
+  luck check of 0.02-0.05 it is a candidate to watch, not a proven edge.
+
 How the lab itself was checked: on 20 synthetic random walks (no edge exists) it produced 0 false
 passes out of 100 verdicts; on synthetic trending data it found the momentum strategy in 9 of 10 cases;
 it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because
