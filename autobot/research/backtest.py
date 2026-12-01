@@ -28,6 +28,8 @@ class Metrics:
     bars: int
     skew: float
     kurtosis: float  # non-excess (normal = 3)
+    round_trips: int = 0  # completed buy-then-sell trades (one still open at the end counts too)
+    win_rate: float = 0.0  # fraction of those trades that made money after fees
 
 
 def bar_returns(closes: list[float]) -> list[float]:
@@ -60,6 +62,31 @@ def strategy_returns(
         prev = pos
     n = max(1, end - 1 - start)
     return net, gross, trades, cost_paid, exp_sum / n
+
+
+def round_trip_returns(
+    closes: list[float], exposure: list[float], cost_rate: float, start: int = 0, end: int | None = None
+) -> list[float]:
+    """The result of every trade, after fees: from the hour it buys to the hour it is back in cash.
+
+    Example: buy, price +3%, +1%, then sell (paying fees both ways) = one trade of about +3.8%.
+    A trade still open at the end is counted with its value at that moment.
+    Used for the win rate: the share of trades that made money.
+    """
+    end = len(closes) if end is None else end
+    net, _, _, _, _ = strategy_returns(closes, exposure, cost_rate, start, end)
+    positions = [min(1.0, max(0.0, exposure[i])) for i in range(start, end - 1)]
+    trips: list[float] = []
+    growth: float | None = None  # value of 1 dollar put into the current trade, None when in cash
+    for pos, r in zip(positions, net):
+        if pos > 0:
+            growth = (1.0 if growth is None else growth) * (1 + r)
+        elif growth is not None:
+            trips.append(growth * (1 + r) - 1)  # the selling hour: only the fee is paid
+            growth = None
+    if growth is not None:
+        trips.append(growth - 1)
+    return trips
 
 
 def _moments(xs: list[float]) -> tuple[float, float, float, float]:
@@ -99,10 +126,17 @@ def max_drawdown(rets: list[float]) -> float:
 
 
 def metrics(
-    net: list[float], gross: list[float], trades: int, cost_paid: float, exposure: float, bars_per_year: float
+    net: list[float],
+    gross: list[float],
+    trades: int,
+    cost_paid: float,
+    exposure: float,
+    bars_per_year: float,
+    trips: list[float] | None = None,
 ) -> Metrics:
-    """Build the scorecard (Metrics) from a list of returns and a few counts."""
+    """Build the scorecard (Metrics) from a list of returns, a few counts and (optionally) each trade's result."""
     mean, sd, skew, kurt = _moments(net)
+    trips = trips or []
     spb = mean / sd if sd > 0 else 0.0
     return Metrics(
         total_return=compound(net),
@@ -116,6 +150,8 @@ def metrics(
         bars=len(net),
         skew=skew,
         kurtosis=kurt,
+        round_trips=len(trips),
+        win_rate=sum(1 for t in trips if t > 0) / len(trips) if trips else 0.0,
     )
 
 
@@ -129,4 +165,5 @@ def backtest(
 ) -> Metrics:
     """Pretend to run a strategy over past prices and return its scorecard."""
     net, gross, trades, cost, exp = strategy_returns(closes, exposure, cost_rate, start, end)
-    return metrics(net, gross, trades, cost, exp, bars_per_year)
+    trips = round_trip_returns(closes, exposure, cost_rate, start, end)
+    return metrics(net, gross, trades, cost, exp, bars_per_year, trips)

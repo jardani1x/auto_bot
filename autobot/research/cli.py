@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config import Settings
-from .data import BAR_SECONDS, DataError, fetch_okx_candles, load_csv, save_csv
-from .lab import Criteria, RunLog, report, run_and_log
+from .data import BAR_SECONDS, Candle, DataError, fetch_okx_candles, load_csv, save_csv
+from .lab import Criteria, RunLog, UserBar, report, run_and_log
 from .strategies import FAMILIES, Family, family
 
 RESEARCH_DIR = Path("data") / "research"
@@ -34,6 +34,16 @@ def add_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-ar
         type=int,
         default=0,
         help="leave out the most recent N days, e.g. 365 to test only on history you have not looked at yet",
+    )
+    run.add_argument(
+        "--other",
+        default=None,
+        help="a second market to compare with, e.g. BTC-USDT when testing ETH (fetch it first). "
+        "Needed by the strategies that compare two coins.",
+    )
+    run.add_argument("--min-return", type=float, default=5.0, help="your minimum return after fees, in %% (default 5)")
+    run.add_argument(
+        "--min-win-rate", type=float, default=40.0, help="your minimum share of winning trades, in %% (default 40)"
     )
     run.add_argument("--force", action="store_true", help="log again even if already tested on this data")
     rs.add_parser("lessons", help="show what every run so far has taught")
@@ -60,6 +70,16 @@ def shortlist(only: str | None) -> list[Family] | None:
     if unknown:
         raise ValueError(f"unknown strategy {', '.join(unknown)}; choose from {', '.join(valid)}")
     return [family("buy_and_hold")] + [family(n) for n in names]
+
+
+def line_up(candles: list[Candle], other: list[Candle]) -> tuple[list[Candle], list[float]]:
+    """Keep only the hours both markets have, and return (this market's candles, the other's closes).
+
+    Example: if ETH has an hour that BTC is missing, that hour is dropped so the two lists match.
+    """
+    other_close = {c.ts: c.close for c in other}
+    kept = [c for c in candles if c.ts in other_close]
+    return kept, [other_close[c.ts] for c in kept]
 
 
 def day_text(ts_ms: int) -> str:
@@ -115,16 +135,34 @@ def main(s: Settings, args: argparse.Namespace) -> int:
         except DataError as exc:
             print(f"FAILED: {exc}", file=sys.stderr)
             return 2
+        other_closes = None
+        other_inst = None
+        if args.other:
+            try:
+                other_inst = market(s, args.other)
+                if other_inst == inst:
+                    raise ValueError("--other must be a different market from --inst")
+                candles, other_closes = line_up(candles, load_csv(csv_path(other_inst, args.bar)))
+            except (ValueError, DataError) as exc:
+                print(f"FAILED: {exc}", file=sys.stderr)
+                return 2
         if args.drop_last_days > 0 and candles:
             cutoff = candles[-1].ts - args.drop_last_days * 86_400_000
             candles = [c for c in candles if c.ts <= cutoff]
             if not candles:
                 print("FAILED: --drop-last-days leaves no data", file=sys.stderr)
                 return 2
+            if other_closes is not None:
+                other_closes = other_closes[: len(candles)]  # candles are oldest first, so this keeps them lined up
+        if not candles:
+            print("FAILED: no candles to test", file=sys.stderr)
+            return 2
         print(f"testing {inst} from {day_text(candles[0].ts)} to {day_text(candles[-1].ts)} ({len(candles)} bars)")
         closes = [c.close for c in candles]
         bars_per_year = 365 * 86_400 / BAR_SECONDS[args.bar]
         data_id = f"okx|{inst}|{args.bar}|{candles[0].ts}|{candles[-1].ts}|{len(candles)}"
+        if other_inst:
+            data_id += f"|other={other_inst}"
         if families:
             data_id += "|only=" + ",".join(f.name for f in families if not f.benchmark)
         cr = cost_rate(s)
@@ -139,11 +177,13 @@ def main(s: Settings, args: argparse.Namespace) -> int:
                 force=args.force,
                 families=families,
                 times=[c.ts for c in candles],
+                other=other_closes,
             )
         except ValueError as exc:
             print(f"FAILED: {exc}", file=sys.stderr)
             return 2
-        text = report(result, log.lessons(), cr)
+        bar = UserBar(args.min_return / 100, args.min_win_rate / 100)
+        text = report(result, log.lessons(), cr, bar)
         out = RESEARCH_DIR / f"report-{inst}.md"
         out.write_text(text, encoding="utf-8")
         print(text)

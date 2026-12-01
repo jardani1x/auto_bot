@@ -172,6 +172,20 @@ First real result (2026-12-01, 4 years of OKX hourly data, tested on Dec 2024 to
 variations in total): **none of the 13 passed on BTC or ETH.** The best new one, `weekday_season`,
 made +9.9% on ETH while holding lost 54%, but lost 9.5% on BTC and failed the luck check on both.
 
+Round 3 (2026-12-01, your goal: at least +5% after fees and 40% winning trades on unseen data): ten
+more ideas, three of which compare BTC with ETH (`--other`). The report now shows each strategy's
+**win rate** (share of buy-then-sell trades that made money after fees) and whether it cleared that
+bar (`--min-return 5 --min-win-rate 40`, the defaults). Result over 118 variations: **no strategy
+passed the lab**. Five cleared the bar on one market only, and each had 2 to 145 trades; four of them
+were about break-even or worse without their single best trade. The strongest, `relative_strength`
+on ETH (+104%, 10 trades, 50% wins, luck check 0.15), lost 17% when the same rule was run on BTC.
+A high win rate alone means little: `mean_reversion` won 68% of its ETH trades and still lost 57%.
+
+```bash
+autobot research run --inst ETH-USDT --other BTC-USDT   # all strategies, incl. the two-coin ones
+autobot research run --inst BTC-USDT --other ETH-USDT
+```
+
 How the lab itself was checked: on 20 synthetic random walks (no edge exists) it produced 0 false
 passes out of 100 verdicts; on synthetic trending data it found the momentum strategy in 9 of 10 cases;
 it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because

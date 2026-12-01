@@ -17,6 +17,13 @@ Sources for the ideas (not for parameters, which are tested here, not copied):
   recent history here, not hard-coded).
 - Staying out of turbulent markets: Moreira & Muir 2017 (above); volatility clustering (Engle 1982).
 - Overreaction after big falls: De Bondt & Thaler, "Does the Stock Market Overreact?", JF 1985.
+- Turn-of-the-month effect: Ariel, "A Monthly Effect in Stock Returns", JFE 1987.
+- RSI: Wilder, "New Concepts in Technical Trading Systems", 1978.
+- Volatility targeting: Moreira & Muir 2017 (above), applied to plain holding.
+- Pairs / relative value: Gatev, Goetzmann & Rouwenhorst, "Pairs Trading", RFS 2006.
+- Relative strength: Jegadeesh & Titman, "Returns to Buying Winners and Selling Losers", JF 1993.
+- Lead-lag between markets: Lo & MacKinlay, "When Are Contrarian Profits Due to Stock Market
+  Overreaction?", RFS 1990 (big assets' moves show up later in smaller ones).
 
 The "candidate" strategies at the bottom (trend_vote, calm_trend, squeeze_breakout, then the
 non-trend group weekday_season, vol_regime, crash_rebound, chop_reversion) are this project's own
@@ -26,7 +33,9 @@ new combination is not the same as an edge. They only earn a place in the bot if
 
 from __future__ import annotations
 
+import calendar
 import math
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -369,6 +378,254 @@ def chop_reversion(closes: list[float], p: dict[str, Any]) -> list[float]:
     return out
 
 
+# --- round 3: ten more ideas, each different from the 13 above -------------------------------
+# Goal set by the user: at least +5% after fees and at least 40% winning trades on unseen data.
+# Several of these are "buy a dip, sell on the bounce" ideas, which usually win often but small;
+# others try to avoid the big losses instead. Three compare BTC with ETH ("other" market).
+
+
+def month_turn(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 1 (calendar): hold only around the turn of the month: the last `before` days and first `after` days.
+
+    Why it might work: salaries, fund flows and monthly rebalancing land around the month's end.
+    Why it might not: shown in stocks; in crypto the evidence is thin. Only ~12 trades a year.
+    """
+    times = bar_times(closes, p)
+    bar_ms = round(365 * DAY_MS / p["bars_per_year"])
+    before, after = p["before"], p["after"]
+    out = []
+    for i in range(len(closes)):
+        day = time.gmtime((times[i] + bar_ms) // 1000)  # the NEXT bar's date (a time, not a price)
+        days_in_month = calendar.monthrange(day.tm_year, day.tm_mon)[1]
+        near_turn = day.tm_mday > days_in_month - before or day.tm_mday <= after
+        out.append(1.0 if near_turn else 0.0)
+    return out
+
+
+def dip_in_uptrend(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 2 (pullback): in a market above its 30-day average, buy a short sharp dip; sell on the bounce.
+
+    Dip = price `z` standard deviations below its `window`-bar average. Sell when back at that average,
+    or if the price falls below the 30-day average (the uptrend may be over).
+    Why it might work: dips in a rising market are often bought back quickly, so many small wins.
+    Why it might not: occasionally the "dip" is the start of a crash, and one big loss wipes many wins.
+    """
+    w, z_in = p["window"], p["z"]
+    mean, std, month_mean = rolling_mean(closes, w), rolling_std(closes, w), rolling_mean(closes, 720)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        m, s, mm = mean[i], std[i], month_mean[i]
+        if m is not None and s is not None and mm is not None and s > 0:
+            z = (closes[i] - m) / s
+            if pos == 0.0 and closes[i] > mm and z < -z_in:
+                pos = 1.0
+            elif pos == 1.0 and (z >= 0 or closes[i] < mm):
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def shock_reversal(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 3 (one-hour panic): after a single hour that falls more than `k` times the usual hourly move,
+    buy and hold for `hold` hours.
+
+    Why it might work: one-hour crashes are often forced selling (liquidations) that partly reverses.
+    Why it might not: sometimes the shock is real news and the price keeps falling.
+    """
+    k, hold = p["k"], p["hold"]
+    lr = log_returns(closes)
+    usual = rolling_std(lr, 168)
+    out, pos, held = [], 0.0, 0
+    for i in range(len(closes)):
+        if pos == 1.0:
+            held += 1
+            if held >= hold:
+                pos, held = 0.0, 0
+        else:
+            u = usual[i - 1] if i > 0 else None  # the usual move BEFORE this hour, so the shock itself is not in it
+            if u is not None and u > 0 and lr[i] < -k * u:
+                pos, held = 1.0, 0
+        out.append(pos)
+    return out
+
+
+def rsi(closes: list[float], n: int) -> list[float | None]:
+    """Relative Strength Index (Wilder): 0-100; below 30 = fallen a lot lately, above 70 = risen a lot."""
+    out: list[float | None] = [None] * len(closes)
+    gain = loss = 0.0
+    for i in range(1, len(closes)):
+        change = closes[i] - closes[i - 1]
+        up, down = max(change, 0.0), max(-change, 0.0)
+        if i <= n:
+            gain, loss = gain + up / n, loss + down / n
+            if i < n:
+                continue
+        else:
+            gain, loss = (gain * (n - 1) + up) / n, (loss * (n - 1) + down) / n
+        out[i] = 100.0 if loss == 0 else 100 - 100 / (1 + gain / loss)
+    return out
+
+
+def rsi_reversal(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 4 (classic high-win-rate rule): buy when RSI(`n`) drops below `low`, sell when it rises above 50.
+
+    Honest note: this is a cousin of mean_reversion (which failed), measured a different way.
+    It is included because it is the best-known rule for a high win rate.
+    """
+    n, low = p["n"], p["low"]
+    r = rsi(closes, n)
+    out, pos = [], 0.0
+    for v in r:
+        if v is not None:
+            if pos == 0.0 and v < low:
+                pos = 1.0
+            elif pos == 1.0 and v > 50:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def trailing_stop_hold(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 5 (risk control): hold, but sell if the price falls `stop` (e.g. 15%) below its best since
+    buying; buy again after waiting `cooldown` hours.
+
+    Why it might work: avoids sitting through the worst part of big crashes.
+    Why it might not: often sells near the bottom and buys back higher (whipsaw).
+    """
+    stop, cooldown = p["stop"], p["cooldown"]
+    out, pos, best, waited = [], 1.0, closes[0] if closes else 0.0, 0
+    for c in closes:
+        if pos == 1.0:
+            best = max(best, c)
+            if c < (1 - stop) * best:
+                pos, waited = 0.0, 0
+        else:
+            waited += 1
+            if waited >= cooldown:
+                pos, best = 1.0, c
+        out.append(pos)
+    return out
+
+
+def vol_target_hold(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 6 (position sizing): always hold some, sized so the expected yearly wobble is `target`.
+
+    Example: target 50%, recent wobble 100% a year -> hold half. Never above 100% (no borrowing).
+    Resizes only on a change bigger than 10% of the account, to keep fees down.
+    Why it might work: crypto losses bunch up in stormy periods; holding less then cuts drawdowns.
+    Why it might not: in a falling market it still loses, only more slowly.
+    """
+    target, vw, bars_per_year = p["target_vol"], p["vol_window"], p["bars_per_year"]
+    vol = rolling_std(log_returns(closes), vw)
+    out, pos = [], 0.0
+    for v in vol:
+        want = 0.0 if v is None or v <= 0 else min(1.0, target / (v * math.sqrt(bars_per_year)))
+        if abs(want - pos) > REBALANCE_BAND:
+            pos = want
+        out.append(pos)
+    return out
+
+
+def other_prices(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """The second market's closing prices (e.g. BTC when testing ETH), checked to line up with `closes`."""
+    other = p["other"]
+    if len(other) != len(closes):
+        raise ValueError("the other market's prices and closes must be the same length")
+    return list(other)
+
+
+def ratio_reversion(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 7 (pairs): hold this coin when it is unusually cheap compared with the other coin.
+
+    Cheap = the price ratio (e.g. ETH/BTC) is `z` standard deviations below its `window`-bar average.
+    Sell when the ratio is back at its average.
+    Why it might work: BTC and ETH move together; gaps between them have tended to close.
+    Why it might not: the ratio can trend for years (ETH/BTC fell for most of 2022-2025).
+    """
+    w, z_in = p["window"], p["z"]
+    other = other_prices(closes, p)
+    ratio = [math.log(a / b) for a, b in zip(closes, other)]
+    mean, std = rolling_mean(ratio, w), rolling_std(ratio, w)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        m, s = mean[i], std[i]
+        if m is not None and s is not None and s > 0:
+            z = (ratio[i] - m) / s
+            if pos == 0.0 and z < -z_in:
+                pos = 1.0
+            elif pos == 1.0 and z >= 0:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def relative_strength(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 8 (winner of two): hold this coin only while it has beaten the other coin over the last
+    `lookback` bars by more than `margin` (the margin stops it flipping on tiny differences).
+
+    Why it might work: the stronger of two related coins has tended to stay stronger for a while.
+    Why it might not: if both fall, holding the one that falls less still loses money.
+    """
+    n, margin = p["lookback"], p["margin"]
+    other = other_prices(closes, p)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        if i >= n:
+            edge = math.log(closes[i] / closes[i - n]) - math.log(other[i] / other[i - n])
+            if pos == 0.0 and edge > margin:
+                pos = 1.0
+            elif pos == 1.0 and edge < -margin:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
+def leader_follow(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 9 (lead-lag): when the other coin jumps more than `jump` over the last `k` hours and this
+    coin has not caught up, buy this coin and hold for `hold` hours.
+
+    Why it might work: news often moves the bigger market first and the smaller one a little later.
+    Why it might not: on large exchanges this gap is usually closed by fast traders within seconds.
+    """
+    k, jump, hold = p["k"], p["jump"], p["hold"]
+    other = other_prices(closes, p)
+    out, pos, held = [], 0.0, 0
+    for i in range(len(closes)):
+        if pos == 1.0:
+            held += 1
+            if held >= hold:
+                pos, held = 0.0, 0
+        elif i >= k:
+            leader_move = other[i] / other[i - k] - 1
+            own_move = closes[i] / closes[i - k] - 1
+            if leader_move > jump and own_move < leader_move / 2:
+                pos, held = 1.0, 0
+        out.append(pos)
+    return out
+
+
+def deep_value(closes: list[float], p: dict[str, Any]) -> list[float]:
+    """Idea 10 (long-term value): buy when the price is `gap` (e.g. 30%) below its `ma`-bar average;
+    sell when it is back at that average.
+
+    Why it might work: crypto has repeatedly recovered from deep discounts to its long-term average.
+    Why it might not: few trades (maybe 1-3 in two years), so even a win says little; and a coin
+    can stay "cheap" for years.
+    """
+    gap, n = p["gap"], p["ma"]
+    mean = rolling_mean(closes, n)
+    out, pos = [], 0.0
+    for i in range(len(closes)):
+        m = mean[i]
+        if m is not None:
+            if pos == 0.0 and closes[i] < (1 - gap) * m:
+                pos = 1.0
+            elif pos == 1.0 and closes[i] >= m:
+                pos = 0.0
+        out.append(pos)
+    return out
+
+
 @dataclass(frozen=True)
 class Family:
     """One type of strategy plus the settings to try for it."""
@@ -379,6 +636,7 @@ class Family:
     idea: str
     benchmark: bool = False
     needs_bar_length: bool = False  # True if the strategy needs to know how long one bar is
+    needs_other: bool = False  # True if it compares two markets (the lab skips it without a second market)
 
     def configs(self, bars_per_year: float) -> list[dict[str, Any]]:
         """Every combination of settings to try, e.g. fast=5 slow=50, fast=5 slow=100, ..."""
@@ -452,6 +710,72 @@ FAMILIES: list[Family] = [
         chop_reversion,
         {"n": [72, 168], "er_max": [0.1, 0.2], "z": [1.5, 2.0]},
         "Candidate: buy dips only in choppy markets; leave if a trend starts.",
+    ),
+    # --- round 3: ten more ideas (user goal: >= +5% after fees and >= 40% winning trades) ---
+    Family(
+        "month_turn",
+        month_turn,
+        {"before": [1, 3], "after": [1, 3]},
+        "Idea: hold only around the turn of the month.",
+        needs_bar_length=True,
+    ),
+    Family(
+        "dip_in_uptrend",
+        dip_in_uptrend,
+        {"window": [24, 72], "z": [1.5, 2.0]},
+        "Idea: buy short dips while above the 30-day average; sell on the bounce.",
+    ),
+    Family(
+        "shock_reversal",
+        shock_reversal,
+        {"k": [3, 4], "hold": [6, 24]},
+        "Idea: buy right after a one-hour crash; sell after a fixed time.",
+    ),
+    Family(
+        "rsi_reversal",
+        rsi_reversal,
+        {"n": [6, 14], "low": [20, 30]},
+        "Idea: classic RSI dip buying (cousin of mean_reversion).",
+    ),
+    Family(
+        "trailing_stop_hold",
+        trailing_stop_hold,
+        {"stop": [0.1, 0.2], "cooldown": [72, 336]},
+        "Idea: hold, sell after a fall from the best price, buy back after a wait.",
+    ),
+    Family(
+        "vol_target_hold",
+        vol_target_hold,
+        {"target_vol": [0.3, 0.5], "vol_window": [72, 336]},
+        "Idea: always hold some, less when the market is stormy.",
+        needs_bar_length=True,
+    ),
+    Family(
+        "ratio_reversion",
+        ratio_reversion,
+        {"window": [168, 720], "z": [1.5, 2.0]},
+        "Idea: hold this coin when it is unusually cheap against the other coin.",
+        needs_other=True,
+    ),
+    Family(
+        "relative_strength",
+        relative_strength,
+        {"lookback": [168, 720], "margin": [0.0, 0.03]},
+        "Idea: hold this coin only while it beats the other coin.",
+        needs_other=True,
+    ),
+    Family(
+        "leader_follow",
+        leader_follow,
+        {"k": [1, 4], "jump": [0.01, 0.02], "hold": [6]},
+        "Idea: when the other coin jumps and this one lags, buy this one.",
+        needs_other=True,
+    ),
+    Family(
+        "deep_value",
+        deep_value,
+        {"gap": [0.2, 0.3], "ma": [2400, 4800]},
+        "Idea: buy far below the 100- or 200-day average, sell back at it.",
     ),
 ]
 

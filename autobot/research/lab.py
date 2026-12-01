@@ -22,11 +22,12 @@ from pathlib import Path
 from statistics import NormalDist
 from typing import Any
 
-from .backtest import Metrics, backtest, metrics, strategy_returns
+from .backtest import Metrics, backtest, metrics, round_trip_returns, strategy_returns
 from .strategies import FAMILIES, Family
 
 LAB_VERSION = "1"  # bump when evaluation logic changes, so old results are not treated as repeats
 EULER_GAMMA = 0.5772156649
+HIDDEN_SETTINGS = ("bars_per_year", "times", "other")  # data handed to a strategy, not settings it chose
 N01 = NormalDist()
 
 
@@ -51,6 +52,22 @@ REASONS = {
     "drawdown": "Drawdown deeper than the allowed limit.",
     "luck": "Could be luck: does not beat what the best of all variations tried would show by chance.",
 }
+
+
+@dataclass(frozen=True)
+class UserBar:
+    """Your own minimum for a strategy, on unseen data: e.g. +5% after fees and 40% of trades winning.
+
+    This is shown next to the lab's verdict. It does not replace the luck check: a strategy can clear
+    your bar by luck (tsmom made +36% on ETH and still failed the luck check).
+    """
+
+    min_return: float = 0.05
+    min_win_rate: float = 0.40
+
+    def met(self, m: Metrics) -> bool:
+        """True if these results clear the bar."""
+        return m.total_return >= self.min_return and m.round_trips > 0 and m.win_rate >= self.min_win_rate
 
 
 @dataclass
@@ -134,15 +151,18 @@ def evaluate(
     criteria: Criteria | None = None,
     families: list[Family] | None = None,
     times: list[int] | None = None,
+    other: list[float] | None = None,
 ) -> LabResult:
     """Judge every strategy type on unseen data and give each a pass/fail with reasons.
 
     Steps: try all settings, pick the best using only earlier data, test on the next window,
     repeat for each window, then apply the pass rules in Criteria.
     `times` (candle start times in ms) lets calendar strategies know the real day of the week.
+    `other` (closing prices of a second market at the same times, e.g. BTC when testing ETH) is
+    needed by the strategies that compare two markets; without it those strategies are left out.
     """
     c = criteria or Criteria()
-    fams = families or FAMILIES
+    fams = [f for f in (families or FAMILIES) if other is not None or not f.needs_other]
     n = len(closes)
     bounds = fold_bounds(n, c)
     oos_start = bounds[0][0]
@@ -152,11 +172,15 @@ def evaluate(
     n_trials = 0
     if times is not None and len(times) != n:
         raise ValueError("times and closes must be the same length")
+    if other is not None and len(other) != n:
+        raise ValueError("the other market's prices and closes must be the same length")
     for f in fams:
         rows = []
         for cfg in f.configs(bars_per_year):
             if f.needs_bar_length and times is not None:
                 cfg = {**cfg, "times": times}
+            if f.needs_other:
+                cfg = {**cfg, "other": other}
             exp = f.signal(closes, cfg)
             rows.append((cfg, exp))
             n_trials += 0 if f.benchmark else 1
@@ -174,11 +198,12 @@ def evaluate(
         is_sharpes: list[float] = []
         for lo, hi in bounds:
             best = max(rows, key=lambda r: backtest(closes, r[1], cost_rate, bars_per_year, 0, lo).sharpe)
-            chosen.append({k: v for k, v in best[0].items() if k not in ("bars_per_year", "times")})
+            chosen.append({k: v for k, v in best[0].items() if k not in HIDDEN_SETTINGS})
             is_sharpes.append(backtest(closes, best[1], cost_rate, bars_per_year, 0, lo).sharpe)
             stitched[lo:hi] = best[1][lo:hi]
         net, gross, trades, cost, avg_exp = strategy_returns(closes, stitched, cost_rate, oos_start, n)
-        oos = metrics(net, gross, trades, cost, avg_exp, bars_per_year)
+        trips = round_trip_returns(closes, stitched, cost_rate, oos_start, n)
+        oos = metrics(net, gross, trades, cost, avg_exp, bars_per_year, trips)
         is_sharpe = sum(is_sharpes) / len(is_sharpes)
         dsr = deflated_sharpe(oos, n_trials)
 
@@ -324,11 +349,12 @@ def run_and_log(
     force: bool = False,
     families: list[Family] | None = None,
     times: list[int] | None = None,
+    other: list[float] | None = None,
 ) -> LabResult:
     """Evaluate the families (all of them unless a shortlist is given), log each result,
     and mark ones already tested on the same data as skipped."""
     c = criteria or Criteria()
-    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families, times)
+    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families, times, other)
     for r in result.results:
         chash = config_hash(next(f for f in FAMILIES if f.name == r.family), c, cost_rate)
         if not force and log.seen(data_id, r.family, chash):
@@ -338,13 +364,40 @@ def run_and_log(
     return result
 
 
+def bar_text(r: FamilyResult, bar: UserBar | None) -> str:
+    """'yes' or 'no' for whether one strategy cleared your bar ('-' for the benchmark or with no bar)."""
+    if bar is None or r.verdict == "benchmark":
+        return "-"
+    return "yes" if bar.met(r.oos) else "no"
+
+
+def bar_summary(result: LabResult, bar: UserBar) -> str:
+    """One paragraph: which strategies cleared your bar, and whether they also passed the luck check."""
+    goal = f"at least {bar.min_return * 100:.0f}% after fees and {bar.min_win_rate * 100:.0f}% winning trades"
+    hits = [r for r in result.results if r.verdict != "benchmark" and bar.met(r.oos)]
+    if not hits:
+        return f"**Your bar** ({goal}, on unseen data): no strategy cleared it."
+    names = ", ".join(
+        f"`{r.family}` ({r.oos.total_return * 100:+.1f}%, {r.oos.win_rate * 100:.0f}% wins, "
+        f"{'passed' if r.verdict == 'pass' else 'FAILED'} the lab)"
+        for r in sorted(hits, key=lambda r: -r.oos.total_return)
+    )
+    return (
+        f"**Your bar** ({goal}, on unseen data) was cleared by: {names}. "
+        "Clearing it without passing the lab (luck check, drawdown, beating holding) is not evidence of an edge."
+    )
+
+
 def settings_text(params: dict[str, Any]) -> str:
     """Show a strategy's settings briefly, e.g. {'lookback': 168, 'er_min': 0.2} -> 'lookback=168 er_min=0.2'."""
     return " ".join(f"{k}={v}" for k, v in params.items()) or "-"
 
 
-def report(result: LabResult, lessons: dict[str, dict[str, Any]], cost_rate: float) -> str:
-    """Write the human-readable report (Markdown) with the recommendation, a results table and lessons."""
+def report(result: LabResult, lessons: dict[str, dict[str, Any]], cost_rate: float, bar: UserBar | None = None) -> str:
+    """Write the human-readable report (Markdown) with the recommendation, a results table and lessons.
+
+    With `bar`, it also says which strategies cleared your own minimum (return and win rate).
+    """
     lines = ["# Strategy lab report", ""]
     lines.append(f"Data: `{result.data_id}`. Costs per trade side: {cost_rate * 100:.3f}% (fee + slippage).")
     lines.append("All numbers below are on data each strategy was NOT tuned on (walk-forward).")
@@ -362,22 +415,24 @@ def report(result: LabResult, lessons: dict[str, dict[str, Any]], cost_rate: flo
             "**Recommendation:** no strategy passed. Do not trade any of them. Keep the bot in paper mode; "
             "holding or staying flat beat every tested strategy once fees and luck are accounted for."
         )
+    if bar is not None:
+        lines += ["", bar_summary(result, bar)]
     lines += [
         "",
         (
-            "| Strategy | Verdict | Sharpe | Return | Before fees | Max DD | Trades | Luck check "
-            "| Settings picked last | Why it failed |"
+            "| Strategy | Verdict | Sharpe | Return | Before fees | Max DD | Trades | Win rate | Your bar "
+            "| Luck check | Settings picked last | Why it failed |"
         ),
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    for r in sorted(result.results, key=lambda r: (r.verdict != "pass", r.verdict != "benchmark", -r.oos.sharpe)):
+    for r in sorted(result.results, key=lambda r: (r.verdict != "pass", r.verdict != "benchmark", -r.oos.total_return)):
         why = "; ".join(r.reason_text()) or ("(benchmark)" if r.verdict == "benchmark" else "-")
         luck = "-" if r.verdict == "benchmark" else f"{r.deflated_sharpe:.2f}"
         picked = settings_text(r.chosen_params[-1]) if r.chosen_params else "-"
         lines.append(
             f"| {r.family} | {r.verdict}{' (already logged)' if r.skipped else ''} | {r.oos.sharpe:.2f} | "
             f"{r.oos.total_return * 100:.1f}% | {r.oos.gross_return * 100:.1f}% | {r.oos.max_drawdown * 100:.1f}% | "
-            f"{r.oos.trades} | {luck} | {picked} | {why} |"
+            f"{r.oos.round_trips} | {r.oos.win_rate * 100:.0f}% | {bar_text(r, bar)} | {luck} | {picked} | {why} |"
         )
     lines += ["", "## Lessons from every run so far", ""]
     if not lessons:

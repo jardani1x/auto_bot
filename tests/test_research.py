@@ -75,19 +75,21 @@ def test_backtest_by_hand():
 
 @pytest.mark.parametrize("fam", [f for f in FAMILIES if not f.benchmark], ids=lambda f: f.name)
 def test_no_strategy_can_see_the_future(fam):
-    """Changing future prices must not change any past decision."""
-    closes = trending(1500)
-    altered = closes[:1000] + [c * 3 for c in closes[1000:]]
+    """Changing future prices (of this market AND the other one) must not change any past decision."""
+    closes, other = trending(6000), trending(6000, seed=7)
+    altered = closes[:5000] + [c * 3 for c in closes[5000:]]
+    other_altered = other[:5000] + [c * 0.3 for c in other[5000:]]
     for cfg in fam.configs(HOURLY):
-        a, b = fam.signal(closes, cfg), fam.signal(altered, cfg)
-        assert a[:1000] == b[:1000], cfg
+        a = fam.signal(closes, {**cfg, "other": other})
+        b = fam.signal(altered, {**cfg, "other": other_altered})
+        assert a[:5000] == b[:5000], cfg
 
 
 def test_exposure_stays_between_0_and_1():
-    closes = random_walk(3000)
+    closes, other = random_walk(6000), random_walk(6000, seed=8)
     for fam in FAMILIES:
         for cfg in fam.configs(HOURLY):
-            assert all(0.0 <= x <= 1.0 for x in fam.signal(closes, cfg))
+            assert all(0.0 <= x <= 1.0 for x in fam.signal(closes, {**cfg, "other": other}))
 
 
 # --- luck check -----------------------------------------------------------------
@@ -152,7 +154,7 @@ def test_run_log_skips_repeats_and_learns(tmp_path):
     assert not any(r.skipped for r in first.results)
     again = run_and_log(log, closes, COST, HOURLY, "rw-1")
     assert all(r.skipped for r in again.results)
-    assert len(log.rows()) == len(FAMILIES)
+    assert len(log.rows()) == len([f for f in FAMILIES if not f.needs_other])  # no second market given
     for i in (2, 3):
         run_and_log(log, random_walk(seed=10 + i), COST, HOURLY, f"rw-{i}")
     lessons = log.lessons()
@@ -416,3 +418,127 @@ def test_chop_reversion_trades_a_choppy_market_and_skips_a_trend():
     assert free.verdict == "pass", free.reasons
     up = [3000 * math.exp(0.001 * i) for i in range(2000)]  # a straight line: never choppy
     assert sum(chop_reversion(up, {"n": 72, "er_max": 0.2, "z": 1.5})) == 0
+
+
+# --- round 3: win rate, your bar, second market, ten more ideas ------------------------------
+
+
+def test_round_trips_and_win_rate_by_hand():
+    from autobot.research.backtest import round_trip_returns
+
+    closes = [100, 103, 104.03, 100, 90, 99, 99, 95, 90]
+    exposure = [1, 1, 0, 0, 1, 0, 1, 1, 1]  # three trades: +4.03%, +10%, and one still open at the end
+    trips = round_trip_returns(closes, exposure, 0.0)
+    assert trips == pytest.approx([0.0403, 0.10, 90 / 99 - 1])
+    m = backtest(closes, exposure, 0.0, HOURLY)
+    assert m.round_trips == 3 and m.win_rate == pytest.approx(2 / 3)
+    # The backtester subtracts the fee from the buying hour's and the selling hour's return.
+    assert round_trip_returns(closes, exposure, 0.01)[0] == pytest.approx((1 + 0.03 - 0.01) * 1.01 * (1 - 0.01) - 1)
+
+
+def test_user_bar_in_report_and_never_on_a_random_walk():
+    from autobot.research.lab import UserBar
+
+    closes, other = random_walk(seed=21), random_walk(seed=22)
+    result = evaluate(closes, COST, HOURLY, other=other)
+    assert {"ratio_reversion", "relative_strength", "leader_follow"} <= {r.family for r in result.results}
+    assert result.passed == []
+    text = report(result, {}, COST, UserBar(0.05, 0.40))
+    assert "| Win rate | Your bar |" in text and "**Your bar** (at least 5% after fees and 40% winning trades" in text
+    with pytest.raises(ValueError, match="same length"):
+        evaluate(closes, COST, HOURLY, other=other[:-1])
+
+
+def test_user_bar_needs_both_return_and_win_rate():
+    from autobot.research.backtest import Metrics
+    from autobot.research.lab import UserBar
+
+    def m(ret, wins, trips=10):
+        return Metrics(ret, ret, 1, 1, -0.1, 20, 0.5, 0, 100, 0, 3, trips, wins)
+
+    bar = UserBar(0.05, 0.40)
+    assert bar.met(m(0.06, 0.45))
+    assert not bar.met(m(0.04, 0.90))  # wins often but not enough profit
+    assert not bar.met(m(0.30, 0.30))  # big profit from a few lucky trades
+    assert not bar.met(m(0.30, 0.0, trips=0))
+
+
+def test_month_turn_holds_only_around_the_month_end():
+    from autobot.research.strategies import month_turn
+
+    jan_1_2024 = MONDAY_2024
+    times = [jan_1_2024 + i * HOUR_MS for i in range(24 * 40)]  # 1 Jan to 9 Feb
+    exp = month_turn([1.0] * len(times), {"before": 2, "after": 1, "bars_per_year": HOURLY, "times": times})
+    # exp[i] is the decision for the NEXT hour, so index 24*d - 1 decides the first hour of day d+1.
+    assert exp[0] == 1.0  # 1 Jan: first day of the month
+    assert exp[24 * 5] == 0.0  # 6 Jan: middle
+    assert exp[24 * 29 - 2] == 0.0  # the last hour of 29 Jan: out
+    assert exp[24 * 29 - 1] == 1.0  # the first hour of 30 Jan: in (30 and 31 are the last 2 days)
+    assert exp[24 * 31 - 1] == 1.0 and exp[24 * 32 - 1] == 0.0  # 1 Feb in, 2 Feb out
+
+
+def test_rsi_by_hand():
+    from autobot.research.strategies import rsi
+
+    up = rsi([float(i) for i in range(1, 20)], 5)
+    assert up[:5] == [None] * 5 and up[5] == 100.0
+    zigzag = rsi([10.0, 11.0, 10.0, 11.0, 10.0, 11.0, 10.0], 4)
+    assert zigzag[4] == pytest.approx(50.0)
+
+
+def test_shock_reversal_and_trailing_stop_by_hand():
+    from autobot.research.strategies import shock_reversal, trailing_stop_hold
+
+    rng, c = random.Random(4), [100.0]
+    for _ in range(300):
+        c.append(c[-1] * math.exp(rng.gauss(0, 0.002)))
+    c += [c[-1] * 0.95] + [c[-1] * 0.95] * 10  # a -5% hour, about 25 times the usual move
+    exp = shock_reversal(c, {"k": 4, "hold": 3})
+    assert exp[300] == 0.0 and exp[301:304] == [1.0, 1.0, 1.0] and exp[304] == 0.0
+
+    prices = [100, 120, 110, 101, 100, 105, 106, 107]
+    assert trailing_stop_hold(prices, {"stop": 0.15, "cooldown": 2}) == [1, 1, 1, 0, 0, 1, 1, 1]
+
+
+def test_ratio_reversion_finds_a_closing_gap():
+    rng = random.Random(41)
+    a, b, walk, gap = [], [], 0.0, 0.0
+    for _ in range(8000):
+        # Small shared market moves: holding one coin still carries them (spot cannot hedge), and with
+        # big ones the gap's profit drowns in noise. Seen in development: 78% wins but failed the luck check.
+        walk += rng.gauss(0, 0.001)
+        gap = 0.97 * gap + rng.gauss(0, 0.004)  # the gap between the coins keeps closing
+        a.append(3000 * math.exp(walk + gap))
+        b.append(3000 * math.exp(walk))
+    fams = [family("buy_and_hold"), family("ratio_reversion")]
+    r = by_name(evaluate(a, 0.0, HOURLY, families=fams, other=b))["ratio_reversion"]
+    assert r.verdict == "pass", r.reasons
+    assert r.oos.win_rate > 0.5
+
+
+def test_leader_follow_catches_a_lagging_coin():
+    rng = random.Random(42)
+    moves = [rng.gauss(0, 0.006) for _ in range(8000)]
+    leader, follower = [3000.0], [3000.0]
+    for i in range(1, 8000):
+        leader.append(leader[-1] * math.exp(moves[i]))
+        follower.append(follower[-1] * math.exp(moves[i - 3] if i >= 3 else 0.0))  # 3 hours late
+    fams = [family("buy_and_hold"), family("leader_follow")]
+    r = by_name(evaluate(follower, 0.0, HOURLY, families=fams, other=leader))["leader_follow"]
+    assert r.verdict == "pass", r.reasons
+
+
+def test_cli_compares_two_markets_and_shows_your_bar(tmp_path):
+    for name, seed in (("ETH-USDT", 51), ("BTC-USDT", 52)):
+        closes = random_walk(3000, seed=seed)
+        rows = [Candle(i * 3_600_000, c, c, c, c) for i, c in enumerate(closes)]
+        if name == "BTC-USDT":
+            rows = rows[:-5]  # BTC is missing the last 5 hours: they must be dropped from ETH too
+        save_csv(rows, tmp_path / "data" / "research" / f"okx-{name}-1H.csv")
+    r = run_cli(tmp_path, "run", "--inst", "ETH-USDT", "--other", "BTC-USDT", "--only", "ratio_reversion,deep_value")
+    assert r.returncode == 0, r.stderr
+    assert "(2995 bars)" in r.stdout and "other=BTC-USDT" in r.stdout
+    assert "| ratio_reversion |" in r.stdout and "| Win rate | Your bar |" in r.stdout
+    assert "at least 5% after fees and 40% winning trades" in r.stdout
+    r = run_cli(tmp_path, "run", "--inst", "ETH-USDT", "--other", "eth-usdt")
+    assert r.returncode == 2 and "different market" in r.stderr
