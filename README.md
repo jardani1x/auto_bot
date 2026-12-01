@@ -120,9 +120,19 @@ why each failure failed. It never changes what the bot trades; that stays your d
 
 ```bash
 autobot research fetch --days 365     # download 1-hour ETH-USDT candles from OKX (public, no key)
-autobot research run                  # test every strategy, log results, write data/research/report.md
+autobot research run                  # test every strategy, log results, write data/research/report-ETH-USDT.md
 autobot research lessons              # what all runs so far have taught
 ```
+
+Options: `--inst BTC-USDT` (another market, for both `fetch` and `run`), `--days 1460` (4 years),
+`--only calm_trend,tsmom` (test a shortlist; buy-and-hold is always included as the benchmark) and
+`--drop-last-days 365` (leave out the most recent year). The report also shows the settings each
+strategy picked in its last window, which you can copy into `.env`.
+
+Why `--drop-last-days`: if you pick a shortlist *after* looking at a year of results, judging that
+shortlist on the same year again would flatter it. Testing on the years before it, and on another
+market, is a fairer second test. The luck check then counts only the shortlist's variations,
+which is fair only because the data is new to them.
 
 How a strategy is judged (walk-forward):
 1. The first half of the history is for tuning. The second half is split into 4 windows.
@@ -154,6 +164,24 @@ How the lab itself was checked: on 20 synthetic random walks (no edge exists) it
 passes out of 100 verdicts; on synthetic trending data it found the momentum strategy in 9 of 10 cases;
 it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because
 of fees" when a profitable-before-fees strategy is run with high costs.
+
+## Paper-trading calm_trend
+
+`calm_trend` was the lab's best near-miss on ETH-USDT: +12.5% on unseen data while holding lost
+15%, but it **failed the luck check**, so it is not proven. To watch it with fake money, put these
+lines in `.env` and start the bot as usual:
+
+```
+FEED=okx
+STRATEGY=calm_trend
+# CALM_LOOKBACK_HOURS=168   # [Guess] use the value the lab report picked
+# CALM_ER_MIN=0.2           # [Guess] use the value the lab report picked
+```
+
+It works on hourly closing prices, so it changes its mind at most once an hour. On startup it loads
+the last week or so of hourly OKX prices so it can decide straight away. Its trades go into their
+own database (`data/autobot-okx-calm_trend.sqlite3`), so they never mix with the placeholder's.
+Delete those lines (or the whole `.env`) to go back to the default.
 
 ## How it works
 

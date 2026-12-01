@@ -29,7 +29,7 @@ The dashboard (`dashboard/`) only reads that database and shows it. Its one butt
 | `.env` (you create it from `.env.example`) | All your settings | You want different limits, price source or speed. **Start here.** |
 | `autobot/config.py` | Reads `.env` and checks the values make sense | You add a brand-new setting |
 | `autobot/prices.py` | Gets prices (OKX, Uniswap on Base, or fake demo prices) | You want another price source |
-| `autobot/strategy.py` | Decides "hold coins" or "hold cash" | You want the bot to follow a different rule |
+| `autobot/strategy.py` | Decides "hold coins" or "hold cash" (`sma_cross` or `calm_trend`, chosen with `STRATEGY` in `.env`) | You want the bot to follow a different rule |
 | `autobot/risk.py` | Turns the strategy's wish into a safe order size, or says no | You want a new safety rule |
 | `autobot/broker.py` | Pretends to execute the order and charges fees | Rarely |
 | `autobot/portfolio.py` | Cash, coins, profit and loss maths | Rarely |

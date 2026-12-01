@@ -107,7 +107,7 @@ let killOn = false;
 function renderSummary(s) {
   $("pxTitle").textContent = `${s.base_symbol} price (${s.quote_symbol})`;
   $("qtyHead").textContent = `Qty ${s.base_symbol}`;
-  $("market").textContent = `${s.market} · source: ${s.price_source || "none yet"} · last price ${s.last_price_ts ? localTime(s.last_price_ts) : "–"}`;
+  $("market").textContent = `${s.market} · strategy: ${s.strategy} · source: ${s.price_source || "none yet"} · last price ${s.last_price_ts ? localTime(s.last_price_ts) : "–"}`;
   $("simBanner").classList.toggle("hidden", s.price_source !== "simulated");
   const age = s.last_price_ts ? (Date.now() - new Date(s.last_price_ts)) / 1000 : null;
   const stale = age === null || age > 180;

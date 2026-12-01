@@ -205,7 +205,7 @@ def test_research_cli_end_to_end(tmp_path):
     )
     assert r.returncode == 0, r.stderr
     assert "Strategy lab report" in r.stdout
-    assert (tmp_path / "data" / "research" / "report.md").is_file()
+    assert (tmp_path / "data" / "research" / "report-ETH-USDT.md").is_file()
     r2 = subprocess.run(
         [sys.executable, "-m", "autobot", "research", "lessons"],
         cwd=tmp_path,
@@ -285,3 +285,44 @@ def test_calm_trend_passes_where_chop_filter_should_help():
     res = by_name(evaluate(trend_and_chop(), COST, HOURLY))
     assert res["calm_trend"].verdict == "pass", res["calm_trend"].reasons
     assert res["calm_trend"].oos.sharpe > res["tsmom"].oos.sharpe
+
+
+# --- shortlist, other markets, held-back history ---------------------------------
+
+
+def run_cli(tmp_path, *args):
+    """Run `python -m autobot research ...` in tmp_path and return the finished process."""
+    repo = Path(__file__).resolve().parents[1]
+    return subprocess.run(
+        [sys.executable, "-m", "autobot", "research", *args],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(repo)},
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+
+
+def test_cli_shortlist_market_and_drop_last_days(tmp_path):
+    csv = tmp_path / "btc.csv"
+    closes = trending(3000)
+    save_csv([Candle(i * 3_600_000, c, c, c, c) for i, c in enumerate(closes)], csv)
+    r = run_cli(
+        tmp_path, "run", "--csv", str(csv), "--inst", "btc-usdt", "--only", "calm_trend,tsmom", "--drop-last-days", "25"
+    )
+    assert r.returncode == 0, r.stderr
+    assert f"({3000 - 25 * 24} bars)" in r.stdout  # the last 25 days were left out
+    assert "| calm_trend |" in r.stdout and "| tsmom |" in r.stdout and "| buy_and_hold |" in r.stdout
+    assert "| donchian |" not in r.stdout  # not on the shortlist
+    assert "Settings picked last" in r.stdout and "lookback=" in r.stdout
+    assert "only=calm_trend,tsmom" in r.stdout and "BTC-USDT" in r.stdout
+    assert "14 variations were tried" in r.stdout  # 9 calm_trend + 5 tsmom: the luck check counts only these
+    assert (tmp_path / "data" / "research" / "report-BTC-USDT.md").is_file()
+
+
+def test_cli_rejects_unknown_strategy_and_bad_market(tmp_path):
+    r = run_cli(tmp_path, "run", "--only", "calm_trend,magic")
+    assert r.returncode == 2 and "unknown strategy magic" in r.stderr
+    r = run_cli(tmp_path, "run", "--inst", "BTC/USDT;")
+    assert r.returncode == 2 and "--inst" in r.stderr

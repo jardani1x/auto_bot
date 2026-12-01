@@ -1,17 +1,20 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
-from autobot.bot import Bot
+from autobot.bot import Bot, make_strategy, warm_up_from_okx
 from autobot.broker import LiveBroker, PaperBroker
 from autobot.config import ConfigError, load_settings
 from autobot.dashboard.app import create_app
 from autobot.db import Database
+from autobot.research.strategies import calm_trend
+from autobot.strategy import CalmTrendStrategy, SmaCrossStrategy, Target
 
 from .conftest import ListFeed
 
@@ -147,3 +150,82 @@ def test_failed_trade_write_leaves_portfolio_unchanged(settings, monkeypatch):
     assert bot.pf.qty == 0 and bot.pf.cash == D(1000) and bot.pf.trade_count == 0
     monkeypatch.undo()
     assert db.replay_portfolio(D(1000)).qty == bot.pf.qty
+
+
+# --- calm_trend in the live bot ------------------------------------------------------
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def test_calm_trend_turns_ticks_into_hourly_closes():
+    """Several ticks per hour; only the last price of each finished hour counts."""
+    s = CalmTrendStrategy(lookback_hours=3, er_min=0.5)
+    hourly = [100.0, 101.0, 102.0, 103.0]
+    for h, close in enumerate(hourly):
+        for m, wobble in ((0, -5.0), (20, 7.0), (59, 0.0)):  # wobbles inside the hour must not matter
+            got = s.update(D(str(close + wobble)), T0 + timedelta(hours=h, minutes=m))
+    assert got is None  # hour 3 has not finished yet, so only 3 closes are known
+    assert s.update(D("90"), T0 + timedelta(hours=4)) is Target.LONG  # hour 3 finished: clean rise
+    assert list(s._closes) == hourly
+
+
+def test_live_calm_trend_matches_the_lab():
+    """The live strategy must decide exactly what the lab's calm_trend would on the same hourly closes."""
+    import math
+    import random
+
+    rng, closes = random.Random(3), [3000.0]
+    for _ in range(400):
+        closes.append(closes[-1] * math.exp(rng.gauss(0, 0.01)))
+    lab = calm_trend(closes, {"lookback": 24, "er_min": 0.2})
+    live = CalmTrendStrategy(24, 0.2)
+    decisions = []
+    for h, c in enumerate(closes):
+        live.update(D(str(c)), T0 + timedelta(hours=h, minutes=59))
+        decisions.append(live.update(D(str(c)), T0 + timedelta(hours=h + 1)))  # first tick of the next hour
+    for h in range(25, len(closes)):
+        want = Target.LONG if lab[h] > 0 else Target.FLAT
+        assert decisions[h] is want, h
+
+
+def test_strategy_setting_picks_strategy_and_its_own_database(tmp_path):
+    s = load_settings({"FEED": "okx", "STRATEGY": "calm_trend"}, dotenv_path=None)
+    assert s.db_path.name == "autobot-okx-calm_trend.sqlite3"  # never mixed with the sma_cross history
+    assert isinstance(make_strategy(s), CalmTrendStrategy)
+    assert isinstance(make_strategy(load_settings({}, dotenv_path=None)), SmaCrossStrategy)
+    for bad in ({"STRATEGY": "magic"}, {"CALM_ER_MIN": "1.5"}, {"CALM_LOOKBACK_HOURS": "1"}):
+        with pytest.raises(ConfigError):
+            load_settings(bad, dotenv_path=None)
+
+
+def test_calm_trend_bot_trades_and_warm_up_failure_is_logged(tmp_path, monkeypatch):
+    from autobot import bot as bot_module
+    from autobot.research.data import Candle, DataError
+
+    s = load_settings(
+        {
+            "STRATEGY": "calm_trend",
+            "CALM_LOOKBACK_HOURS": "3",
+            "CALM_ER_MIN": "0.5",
+            "DB_PATH": str(tmp_path / "c.sqlite3"),
+        },
+        dotenv_path=None,
+    )
+    db = Database(s.db_path)
+    strat = make_strategy(s)
+    assert isinstance(strat, CalmTrendStrategy)
+
+    def broken(*_a, **_k):
+        raise DataError("offline")
+
+    monkeypatch.setattr(bot_module, "fetch_okx_candles", broken)
+    warm_up_from_okx(strat, s, db)
+    assert "warm-up from OKX failed" in db.query("SELECT message FROM events ORDER BY id DESC LIMIT 1")[0]["message"]
+
+    monkeypatch.setattr(
+        bot_module, "fetch_okx_candles", lambda *a, **k: [Candle(i, 1, 1, 1, 3000.0 + i) for i in range(5)]
+    )
+    warm_up_from_okx(strat, s, db)
+    assert strat.ready
+    bot = Bot(s, ListFeed([3010, 3010]), db, PaperBroker(s), strategy=strat)
+    assert bot.step().traded  # clean uptrend in the warm-up data: it buys straight away

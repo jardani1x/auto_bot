@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -20,10 +21,35 @@ from .config import Settings
 from .db import Database, iso
 from .portfolio import Portfolio
 from .prices import PriceFeed, PriceFeedError, PriceTick
+from .research.data import DataError, fetch_okx_candles
 from .risk import RiskManager
-from .strategy import SmaCrossStrategy
+from .strategy import CalmTrendStrategy, SmaCrossStrategy, Strategy
 
 log = logging.getLogger("autobot")
+
+
+def make_strategy(settings: Settings) -> Strategy:
+    """Build the strategy named by STRATEGY in your .env file (sma_cross or calm_trend)."""
+    if settings.strategy == "calm_trend":
+        return CalmTrendStrategy(settings.calm_lookback_hours, float(settings.calm_er_min))
+    return SmaCrossStrategy(settings.sma_fast, settings.sma_slow)
+
+
+def warm_up_from_okx(strategy: CalmTrendStrategy, settings: Settings, db: Database) -> None:
+    """Give calm_trend the last few days of hourly OKX prices, so it can decide straight away.
+
+    Without this it would need `lookback` hours (a week by default) of live prices first.
+    If OKX cannot be reached it says so in the Events table and warms up from live prices instead.
+    """
+    days = math.ceil((settings.calm_lookback_hours + 48) / 24)
+    try:
+        candles = fetch_okx_candles(settings.okx_base_url, settings.okx_inst_id, "1H", days)
+    except DataError as exc:
+        db.log("warn", f"calm_trend warm-up from OKX failed ({exc}); warming up from live prices instead")
+        return
+    strategy.warm_up_closes(c.close for c in candles)
+    state = "ready" if strategy.ready else "still warming up"
+    db.log("info", f"calm_trend loaded {len(candles)} hourly {settings.okx_inst_id} closes from OKX ({state})")
 
 
 @dataclass
@@ -44,7 +70,7 @@ class Bot:
         feed: PriceFeed,
         db: Database,
         broker: Broker,
-        strategy: SmaCrossStrategy | None = None,
+        strategy: Strategy | None = None,
         risk: RiskManager | None = None,
     ) -> None:
         """Set up the bot and pick up where it left off.
@@ -56,7 +82,7 @@ class Bot:
         self.feed = feed
         self.db = db
         self.broker = broker
-        self.strategy = strategy or SmaCrossStrategy(settings.sma_fast, settings.sma_slow)
+        self.strategy: Strategy = strategy or make_strategy(settings)
         self.risk = risk or RiskManager(settings)
         self.starting_cash = db.starting_cash(settings.starting_cash_usd)
         if self.starting_cash != settings.starting_cash_usd:
@@ -66,10 +92,12 @@ class Bot:
                 f"{self.starting_cash}. Use a new DB_PATH to start over.",
             )
         self.pf: Portfolio = db.replay_portfolio(self.starting_cash)
-        # Warm the strategy from stored prices of the same source, so a restart does not reset signals.
+        # Warm the SMA strategy from stored prices of the same source, so a restart does not reset signals.
+        # (calm_trend works on hourly prices instead; see warm_up_from_okx.)
         source = feed.source_name
-        warm = [Decimal(r["price"]) for r in db.recent_prices(settings.sma_slow) if r["source"] == source]
-        self.strategy.warm_up(warm)
+        if isinstance(self.strategy, SmaCrossStrategy):
+            warm = [Decimal(r["price"]) for r in db.recent_prices(settings.sma_slow) if r["source"] == source]
+            self.strategy.warm_up(warm)
         last = db.last_price()
         self.last_price: Decimal | None = None
         self.last_price_ts: datetime | None = None
@@ -136,7 +164,7 @@ class Bot:
 
         self.last_price, self.last_price_ts = tick.price, tick.ts
         self.db.insert_price(tick.ts, tick.price, tick.source)
-        target = self.strategy.update(tick.price)
+        target = self.strategy.update(tick.price, tick.ts)
         kill = self.db.kill_switch_on()
         decision = self.risk.decide(target, self.pf, tick.price, self.day_pnl(tick.ts, tick.price), kill)
 

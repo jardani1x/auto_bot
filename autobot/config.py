@@ -25,6 +25,7 @@ USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 
 
 FEEDS = ("base_dex", "okx")
+STRATEGIES = ("sma_cross", "calm_trend")
 OKX_DEFAULT_URL = "https://www.okx.com"
 
 
@@ -108,7 +109,10 @@ class Settings:
     min_trade_usd: Decimal = Decimal(5)
     max_price_jump_pct: Decimal = Decimal(10)  # ignore a tick that moves more than this
 
-    # Strategy (SMA crossover, a placeholder strategy, not a recommendation)
+    # Strategy: "sma_cross" (placeholder) or "calm_trend" (the lab's near-miss; NOT proven)
+    strategy: str = "sma_cross"
+    calm_lookback_hours: int = 168  # [Guess] middle of the lab's grid (72, 168, 336)
+    calm_er_min: Decimal = Decimal("0.2")  # [Guess] middle of the lab's grid (0.1, 0.2, 0.3)
     sma_fast: int = 5
     sma_slow: int = 20
     target_position_usd: Decimal = Decimal(200)
@@ -120,6 +124,12 @@ class Settings:
 
     def __post_init__(self) -> None:
         """Check the settings make sense together (for example: one trade can't be bigger than the max position)."""
+        if self.strategy not in STRATEGIES:
+            raise ConfigError(f"STRATEGY must be one of {', '.join(STRATEGIES)}, got {self.strategy!r}")
+        if self.calm_lookback_hours < 2:
+            raise ConfigError("CALM_LOOKBACK_HOURS must be at least 2")
+        if not 0 < self.calm_er_min < 1:
+            raise ConfigError("CALM_ER_MIN must be between 0 and 1 (e.g. 0.2)")
         if self.sma_fast >= self.sma_slow:
             raise ConfigError("SMA_FAST must be smaller than SMA_SLOW")
         if self.max_trade_usd <= 0 or self.max_position_usd <= 0:
@@ -206,7 +216,11 @@ def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path 
         )
 
     feed = env.get("FEED", "base_dex").strip().lower()
-    default_db = Path("data") / ("autobot-okx.sqlite3" if feed == "okx" else "autobot.sqlite3")
+    strategy = env.get("STRATEGY", "sma_cross").strip().lower()
+    # Each price source and strategy gets its own database by default, so their histories never mix.
+    # e.g. data/autobot.sqlite3, data/autobot-okx.sqlite3, data/autobot-okx-calm_trend.sqlite3
+    db_name = "autobot" + ("-okx" if feed == "okx" else "") + ("" if strategy == "sma_cross" else f"-{strategy}")
+    default_db = Path("data") / f"{db_name}.sqlite3"
     return Settings(
         feed=feed,
         okx_base_url=env.get("OKX_BASE_URL", OKX_DEFAULT_URL).strip().rstrip("/"),
@@ -229,10 +243,12 @@ def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path 
         daily_loss_limit_usd=_dec(env, "DAILY_LOSS_LIMIT_USD", "50"),
         min_trade_usd=_dec(env, "MIN_TRADE_USD", "5"),
         max_price_jump_pct=_dec(env, "MAX_PRICE_JUMP_PCT", "10"),
+        strategy=strategy,
+        calm_lookback_hours=_int(env, "CALM_LOOKBACK_HOURS", 168),
+        calm_er_min=_dec(env, "CALM_ER_MIN", "0.2"),
         sma_fast=_int(env, "SMA_FAST", 5),
         sma_slow=_int(env, "SMA_SLOW", 20),
         target_position_usd=_dec(env, "TARGET_POSITION_USD", "200"),
-        # Each feed gets its own database by default so their histories never mix.
         db_path=Path(env.get("DB_PATH", str(default_db))),
         dashboard_host=env.get("DASHBOARD_HOST", "127.0.0.1").strip(),
         dashboard_port=_int(env, "DASHBOARD_PORT", 8000),

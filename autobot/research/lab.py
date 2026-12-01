@@ -316,10 +316,12 @@ def run_and_log(
     data_id: str,
     criteria: Criteria | None = None,
     force: bool = False,
+    families: list[Family] | None = None,
 ) -> LabResult:
-    """Evaluate all families, log each result, and mark ones already tested on the same data as skipped."""
+    """Evaluate the families (all of them unless a shortlist is given), log each result,
+    and mark ones already tested on the same data as skipped."""
     c = criteria or Criteria()
-    result = evaluate(closes, cost_rate, bars_per_year, data_id, c)
+    result = evaluate(closes, cost_rate, bars_per_year, data_id, c, families)
     for r in result.results:
         chash = config_hash(next(f for f in FAMILIES if f.name == r.family), c, cost_rate)
         if not force and log.seen(data_id, r.family, chash):
@@ -327,6 +329,11 @@ def run_and_log(
             continue
         log.record(r, data_id, chash)
     return result
+
+
+def settings_text(params: dict[str, Any]) -> str:
+    """Show a strategy's settings briefly, e.g. {'lookback': 168, 'er_min': 0.2} -> 'lookback=168 er_min=0.2'."""
+    return " ".join(f"{k}={v}" for k, v in params.items()) or "-"
 
 
 def report(result: LabResult, lessons: dict[str, dict[str, Any]], cost_rate: float) -> str:
@@ -350,16 +357,20 @@ def report(result: LabResult, lessons: dict[str, dict[str, Any]], cost_rate: flo
         )
     lines += [
         "",
-        "| Strategy | Verdict | Sharpe | Return | Before fees | Max DD | Trades | Luck check | Why it failed |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        (
+            "| Strategy | Verdict | Sharpe | Return | Before fees | Max DD | Trades | Luck check "
+            "| Settings picked last | Why it failed |"
+        ),
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for r in sorted(result.results, key=lambda r: (r.verdict != "pass", r.verdict != "benchmark", -r.oos.sharpe)):
         why = "; ".join(r.reason_text()) or ("(benchmark)" if r.verdict == "benchmark" else "-")
         luck = "-" if r.verdict == "benchmark" else f"{r.deflated_sharpe:.2f}"
+        picked = settings_text(r.chosen_params[-1]) if r.chosen_params else "-"
         lines.append(
             f"| {r.family} | {r.verdict}{' (already logged)' if r.skipped else ''} | {r.oos.sharpe:.2f} | "
             f"{r.oos.total_return * 100:.1f}% | {r.oos.gross_return * 100:.1f}% | {r.oos.max_drawdown * 100:.1f}% | "
-            f"{r.oos.trades} | {luck} | {why} |"
+            f"{r.oos.trades} | {luck} | {picked} | {why} |"
         )
     lines += ["", "## Lessons from every run so far", ""]
     if not lessons:

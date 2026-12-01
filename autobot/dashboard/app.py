@@ -78,6 +78,7 @@ def create_app(settings: Settings) -> FastAPI:
             return {
                 "mode": "paper",
                 "market": settings.market_label,
+                "strategy": settings.strategy,
                 "base_symbol": settings.base_symbol,
                 "quote_symbol": settings.quote_symbol,
                 "price_source": last["source"] if last else None,
