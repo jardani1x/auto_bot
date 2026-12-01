@@ -646,6 +646,21 @@ def bar_high_low(closes: list[float], p: dict[str, Any]) -> tuple[list[float], l
     return list(high), list(low)
 
 
+def hold_step(pos: float, held: int, trigger: bool, hold: int) -> tuple[float, int]:
+    """One bar of `hold_for`: given today's position, hours held and signal, return tomorrow's (pos, held).
+
+    The live bot calls this once per finished hour, so it follows exactly the same rule as the lab.
+    """
+    if pos == 1.0:
+        held += 1
+        if held >= hold:
+            return 0.0, 0
+        return pos, held
+    if trigger:
+        return 1.0, 0
+    return pos, held
+
+
 def hold_for(triggers: list[bool], hold: int) -> list[float]:
     """Turn buy signals into positions: after each signal, hold for `hold` bars, then sell.
 
@@ -653,14 +668,27 @@ def hold_for(triggers: list[bool], hold: int) -> list[float]:
     """
     out, pos, held = [], 0.0, 0
     for t in triggers:
-        if pos == 1.0:
-            held += 1
-            if held >= hold:
-                pos, held = 0.0, 0
-        elif t:
-            pos, held = 1.0, 0
+        pos, held = hold_step(pos, held, t, hold)
         out.append(pos)
     return out
+
+
+def lower_wick_triggers(closes: list[float], p: dict[str, Any]) -> list[bool]:
+    """The buy signals of `lower_wick_reversal`, before the holding rule is applied.
+
+    Bar i is a signal when its low fell more than `k` times the usual hourly move (over the 168 hours
+    before it) below the previous close, and it closed in the top 30% of its range.
+    """
+    high, low = bar_high_low(closes, p)
+    k = p["k"]
+    usual = rolling_std(log_returns(closes), 168)
+    triggers = []
+    for i in range(len(closes)):
+        u = usual[i - 1] if i > 0 else None
+        rng = high[i] - low[i]
+        ok = u is not None and u > 0 and rng > 0
+        triggers.append(ok and math.log(low[i] / closes[i - 1]) < -k * (u or 0) and (closes[i] - low[i]) / rng > 0.7)
+    return triggers
 
 
 def lower_wick_reversal(closes: list[float], p: dict[str, Any]) -> list[float]:
@@ -670,16 +698,7 @@ def lower_wick_reversal(closes: list[float], p: dict[str, Any]) -> list[float]:
     Why it might work: buyers stepped in hard during the hour, so the low was rejected.
     Why it might not: candlestick patterns rarely survive careful testing.
     """
-    high, low = bar_high_low(closes, p)
-    k, hold = p["k"], p["hold"]
-    usual = rolling_std(log_returns(closes), 168)
-    triggers = []
-    for i in range(len(closes)):
-        u = usual[i - 1] if i > 0 else None
-        rng = high[i] - low[i]
-        ok = u is not None and u > 0 and rng > 0
-        triggers.append(ok and math.log(low[i] / closes[i - 1]) < -k * (u or 0) and (closes[i] - low[i]) / rng > 0.7)
-    return hold_for(triggers, hold)
+    return hold_for(lower_wick_triggers(closes, p), p["hold"])
 
 
 def close_strength(closes: list[float], p: dict[str, Any]) -> list[float]:

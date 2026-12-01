@@ -234,8 +234,11 @@ def test_calm_trend_bot_trades_and_warm_up_failure_is_logged(tmp_path, monkeypat
 # --- lower_wick in the live bot ------------------------------------------------------
 
 
-def wicky_hours(n=900, seed=11):
-    """Made-up hourly (high, low, close) with a long lower wick now and then. Returns (highs, lows, closes)."""
+def wicky_hours(n=900, seed=11, every=(37,)):
+    """Made-up hourly (high, low, close) with a long lower wick now and then. Returns (highs, lows, closes).
+
+    A plunge-and-recover hour is planted whenever the hour number is a multiple of one of `every`.
+    """
     import math
     import random
 
@@ -243,7 +246,7 @@ def wicky_hours(n=900, seed=11):
     for i in range(1, n):
         c = closes[-1] * math.exp(rng.gauss(0, 0.004))
         hi, lo = max(c, closes[-1]) * 1.001, min(c, closes[-1]) * 0.999
-        if i % 37 == 0:
+        if any(i % e == 0 for e in every):
             lo = closes[-1] * 0.95  # a plunge inside the hour...
             c = max(c, lo + 0.8 * (hi - lo))  # ...that closes near the top of the hour's range
         closes.append(c)
@@ -252,54 +255,121 @@ def wicky_hours(n=900, seed=11):
     return highs, lows, closes
 
 
-def test_live_lower_wick_matches_the_lab_hour_by_hour():
+@pytest.mark.parametrize(("hold", "every"), [(24, (37,)), (48, (37,)), (24, (5, 11, 37))])
+def test_live_lower_wick_matches_the_lab_hour_by_hour(hold, every):
+    """Fed tick by tick, the live strategy gives the lab's answer for every hour.
+
+    hold=48 and the bursts of plunges make signals arrive while already holding (the lab ignores
+    those), which a fresh recount on a short memory window would get wrong.
+    """
     from autobot.research.strategies import lower_wick_reversal
 
-    highs, lows, closes = wicky_hours()
-    lab = lower_wick_reversal(closes, {"k": 3, "hold": 24, "highs": highs, "lows": lows})
+    highs, lows, closes = wicky_hours(every=every)
+    lab = lower_wick_reversal(closes, {"k": 3, "hold": hold, "highs": highs, "lows": lows})
     assert sum(lab) > 50  # the planted wicks really trigger trades
-    live = LowerWickStrategy(3, 24)  # no OKX: builds each hour from the prices it sees
+    live = LowerWickStrategy(3, hold)  # no OKX: builds each hour from the prices it sees
     decisions = []
     for h, (hi, lo, c) in enumerate(zip(highs, lows, closes)):
         for minute, price in ((0, (hi + lo) / 2), (10, hi), (20, lo), (59, c)):  # four ticks inside the hour
             live.update(D(str(price)), T0 + timedelta(hours=h, minutes=minute))
         decisions.append(live.update(D(str(c)), T0 + timedelta(hours=h + 1)))  # first tick of the next hour
-    start = LowerWickStrategy.USUAL_MOVE_HOURS + 2
-    for h in range(start, len(closes)):
+    start = LowerWickStrategy.SIGNAL_HOURS
+    assert all(d is None for d in decisions[: start - 1])
+    for h in range(start - 1, len(closes)):
         want = Target.LONG if lab[h] > 0 else Target.FLAT
         assert decisions[h] is want, h
 
 
-def test_lower_wick_prefers_okx_candles_and_fills_missed_hours():
-    asked = []
+class FakeOkx:
+    """Stands in for OKX: knows some hourly bars, records what was asked, can be switched off."""
 
-    def okx(hour):
-        asked.append(hour)
-        return None if hour == T0 + timedelta(hours=2) else (110.0, 90.0, 100.0)
+    def __init__(self, bars):
+        """`bars` maps an hour's start time to its (high, low, close)."""
+        self.bars, self.asked, self.down = dict(bars), [], False
 
+    def __call__(self, first, last):
+        """Answer like okx_hour_source: every known bar from `first` to `last`."""
+        self.asked.append((first, last))
+        if self.down:
+            raise OSError("offline")
+        return {h: b for h, b in self.bars.items() if first <= h <= last}
+
+
+def at(hours, minutes=0):
+    """The time `hours` hours and `minutes` minutes after T0."""
+    return T0 + timedelta(hours=hours, minutes=minutes)
+
+
+def test_lower_wick_prefers_okx_candles_and_fills_missed_hours_in_one_call():
+    """Each finished hour uses OKX's bar; a gap is filled with one download; unknown hours are skipped."""
+    okx = FakeOkx({at(h): (110.0, 90.0, 100.0) for h in range(10) if h != 2})
     s = LowerWickStrategy(3, 24, hour_source=okx)
-    s.update(D("100"), T0)
-    s.update(D("101"), T0 + timedelta(minutes=30))
-    s.update(D("100"), T0 + timedelta(hours=1))  # hour 0 finished: OKX's candle is used
+    s.update(D("100"), at(0))
+    s.update(D("101"), at(0, 30))
+    s.update(D("100"), at(1))  # hour 0 finished: OKX's candle is used
     assert s.last_bar_source == "okx" and list(s._lows) == [90.0]
-    s.update(D("100"), T0 + timedelta(hours=1, minutes=30))
-    s.update(D("100"), T0 + timedelta(hours=5))  # offline for hours 2-4: hour 1 + missed 2, 3, 4 asked
-    assert asked == [T0 + timedelta(hours=h) for h in range(5)]
+    s.update(D("100"), at(1, 30))
+    okx.asked.clear()
+    s.update(D("100"), at(5))  # offline for hours 2-4
+    assert okx.asked == [(at(1), at(4))]  # one download for the whole gap
     assert len(s._closes) == 4  # hour 2 had no OKX candle and no prices of ours: skipped, not invented
     notes = s.pop_notes()
-    assert any("missing hour skipped" in n for n in notes) and s.pop_notes() == []
+    assert any("filled 2 earlier hours, skipped 1" in n for n in notes) and s.pop_notes() == []
 
-    def broken(hour):
-        raise OSError("offline")
 
-    s2 = LowerWickStrategy(3, 24, hour_source=broken)
-    s2.update(D("100"), T0)
-    s2.update(D("99"), T0 + timedelta(minutes=30))
-    s2.update(D("100"), T0 + timedelta(hours=1))
-    assert s2.last_bar_source == "own ticks" and list(s2._lows) == [99.0]
+def test_lower_wick_waits_a_few_minutes_for_okx_then_uses_its_own_prices():
+    """If OKX answers but lacks the hour that just ended, it asks again; after 5 minutes it uses own ticks."""
+    okx = FakeOkx({})
+    s = LowerWickStrategy(3, 24, hour_source=okx)
+    s.update(D("100"), at(0))
+    s.update(D("99"), at(0, 30))
+    s.update(D("100"), at(1))
+    assert len(s._closes) == 0  # still waiting for OKX
+    okx.bars[at(0)] = (105.0, 95.0, 100.0)  # OKX publishes it a minute later
+    s.update(D("100"), at(1, 1))
+    assert s.last_bar_source == "okx" and list(s._lows) == [95.0]
+    s.update(D("100"), at(2))
+    s.update(D("100"), at(2, 4))
+    assert len(s._closes) == 1  # 4 minutes: still waiting
+    s.update(D("100"), at(2, 5))
+    assert s.last_bar_source == "own ticks" and len(s._closes) == 2
+
+    okx.down = True  # OKX unreachable: no point waiting, use our own prices at once
+    s.update(D("98"), at(2, 30))
+    s.update(D("100"), at(3))
+    assert s.last_bar_source == "own ticks" and len(s._closes) == 3 and list(s._lows)[-1] == 98.0
+
+
+def test_lower_wick_fills_the_gap_after_warm_up_and_ignores_hours_it_already_has():
+    """Warm-up ends at 08:00; the bot starts at 10:00, so the 09:00 hour must be fetched, not lost."""
+    from autobot.research.data import Candle
+
+    ms = int(T0.timestamp() * 1000)
+    okx = FakeOkx({at(9): (120.0, 80.0, 100.0)})
+    s = LowerWickStrategy(3, 24, hour_source=okx)
+    s.warm_up_candles([Candle(ms + h * 3_600_000, 100.0, 101.0, 99.0, 100.0) for h in range(9)])
+    assert s._last_bar_hour == at(8)
+    s.update(D("100"), at(8, 59))  # our clock is a little behind: hour 8 is already stored
+    assert len(s._closes) == 9
+    s.update(D("100"), at(10))
+    assert len(s._closes) == 10 and list(s._lows)[-1] == 80.0
+
+
+def test_lower_wick_after_a_long_gap_fills_the_most_recent_hours():
+    """Offline far longer than its memory: it still fills the latest hours instead of none."""
+    okx = FakeOkx({at(h): (101.0, 99.0, 100.0) for h in range(1000)})
+    s = LowerWickStrategy(3, 24, hour_source=okx)
+    s.update(D("100"), at(0))
+    s.update(D("100"), at(1))
+    okx.asked.clear()
+    s.update(D("100"), at(900))
+    assert okx.asked == [(at(900 - s.history_hours), at(899))]
+    assert s.ready and s._last_bar_hour == at(899)
+    assert any("offline too long" in n for n in s.pop_notes())
 
 
 def test_lower_wick_settings_and_its_own_database():
+    """STRATEGY=lower_wick builds the strategy with its defaults, a database of its own, and needs OKX."""
     s = load_settings({"FEED": "okx", "STRATEGY": "lower_wick"}, dotenv_path=None)
     assert s.db_path.name == "autobot-okx-lower_wick.sqlite3"
     strat = make_strategy(s)
@@ -311,6 +381,7 @@ def test_lower_wick_settings_and_its_own_database():
 
 
 def test_lower_wick_bot_warms_up_trades_and_logs_the_hour(tmp_path, monkeypatch):
+    """The real bot wiring: warm up from (fake) OKX history, then a wick hour makes the bot buy."""
     from autobot import bot as bot_module
     from autobot.research.data import Candle
 
@@ -318,7 +389,8 @@ def test_lower_wick_bot_warms_up_trades_and_logs_the_hour(tmp_path, monkeypatch)
         {"FEED": "okx", "STRATEGY": "lower_wick", "DB_PATH": str(tmp_path / "w.sqlite3")}, dotenv_path=None
     )
     db = Database(s.db_path)
-    highs, lows, closes = wicky_hours(400)
+    highs, lows, closes = wicky_hours(400, every=(10_000,))  # no planted wicks
+    closes[-1], highs[-1], lows[-1] = closes[-2], closes[-2], closes[-2] * 0.9  # ...except the last hour
     start_ms = int(T0.timestamp() * 1000)
     candles = [Candle(start_ms + i * 3_600_000, c, h, lo, c) for i, (h, lo, c) in enumerate(zip(highs, lows, closes))]
     monkeypatch.setattr(bot_module, "fetch_okx_candles", lambda *a, **k: candles)
@@ -326,10 +398,6 @@ def test_lower_wick_bot_warms_up_trades_and_logs_the_hour(tmp_path, monkeypatch)
     assert isinstance(strat, LowerWickStrategy)
     warm_up_from_okx(strat, s, db)
     assert strat.ready and "lower_wick loaded 400 hourly" in db.query("SELECT message FROM events")[-1]["message"]
-    # Force a known state: the last warm-up hour was a wick, so the bot should want to hold now.
-    strat._highs[-1], strat._lows[-1], strat._closes[-2] = 3000.0, 2700.0, 3000.0
-    strat._closes[-1] = 2990.0
-    strat._decide()
-    assert strat._want is Target.LONG
-    bot = Bot(s, ListFeed([2990, 2990]), db, PaperBroker(s), strategy=strat)
+    assert strat._want is Target.LONG  # the last warm-up hour was a wick: it wants to hold now
+    bot = Bot(s, ListFeed([closes[-1], closes[-1]]), db, PaperBroker(s), strategy=strat)
     assert bot.step().traded

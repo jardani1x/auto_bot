@@ -12,7 +12,6 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -24,7 +23,7 @@ from .portfolio import Portfolio
 from .prices import PriceFeed, PriceFeedError, PriceTick
 from .research.data import DataError, fetch_okx_candles
 from .risk import RiskManager
-from .strategy import CalmTrendStrategy, LowerWickStrategy, SmaCrossStrategy, Strategy
+from .strategy import Bar, CalmTrendStrategy, HourSource, LowerWickStrategy, SmaCrossStrategy, Strategy
 
 log = logging.getLogger("autobot")
 
@@ -38,20 +37,25 @@ def make_strategy(settings: Settings) -> Strategy:
     return SmaCrossStrategy(settings.sma_fast, settings.sma_slow)
 
 
-def okx_hour_source(settings: Settings) -> Callable[[datetime], tuple[float, float, float] | None]:
-    """Make a function that fetches one finished hour's official candle (high, low, close) from OKX.
+def okx_hour_source(settings: Settings) -> HourSource:
+    """Make a function that fetches the official hourly candles (high, low, close) from OKX.
 
-    It returns None if OKX has not published that hour yet; the strategy then uses its own prices.
+    One call downloads every hour from `first` to `last` at once (so a long gap is one download,
+    not one per hour). Hours OKX has not published yet are simply missing from the answer.
     """
 
-    def fetch(hour: datetime) -> tuple[float, float, float] | None:
-        """Ask OKX for the 1-hour candle that started at `hour`."""
-        start_ms = int(hour.timestamp() * 1000)
-        days = max(1, math.ceil((time.time() * 1000 - start_ms) / 86_400_000) + 1)
-        for c in fetch_okx_candles(settings.okx_base_url, settings.okx_inst_id, "1H", days, timeout=10, pause=0.1):
-            if c.ts == start_ms:
-                return c.high, c.low, c.close
-        return None
+    def fetch(first: datetime, last: datetime) -> dict[datetime, Bar]:
+        """Ask OKX for the finished 1-hour candles that started from `first` to `last`."""
+        first_ms, last_ms = int(first.timestamp() * 1000), int(last.timestamp() * 1000)
+        days = max(1, math.ceil((time.time() * 1000 - first_ms) / 86_400_000) + 1)
+        candles = fetch_okx_candles(
+            settings.okx_base_url, settings.okx_inst_id, "1H", days, timeout=10, pause=0.1, endpoint="candles"
+        )
+        return {
+            datetime.fromtimestamp(c.ts / 1000, tz=timezone.utc): (c.high, c.low, c.close)
+            for c in candles
+            if first_ms <= c.ts <= last_ms
+        }
 
     return fetch
 

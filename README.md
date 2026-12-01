@@ -218,11 +218,26 @@ STRATEGY=lower_wick
 # OKX_INST_ID=BTC-USDT     # the default is ETH-USDT
 ```
 
-The live decision is made by the same function the lab tested (a test checks they agree hour by
-hour). At the end of each hour the bot asks OKX for that hour's official candle; if OKX has not
-published it yet it uses the prices it saw itself (the Events table says which). On startup it loads
-about two weeks of hourly OKX candles so it can decide straight away. Trades go into
+The live decision is made by the same signal function and holding rule the lab tested (tests check
+they agree hour by hour, including when signals arrive while already holding). At the end of each
+hour the bot asks OKX for that hour's official candle; if OKX has not published it yet it asks again
+for up to 5 minutes, then uses the prices it saw itself (the Events table says which). Hours missed
+while the bot was off are downloaded in one go when it comes back. On startup it loads about 18 days
+of hourly OKX candles so it can decide straight away. Trades go into
 `data/autobot-okx-lower_wick.sqlite3`. Expect few trades: about one or two a month per coin.
+
+**An independent re-test (2026-12-01) found no evidence of a real edge.** It reproduced the lab's
+numbers exactly, then showed:
+- Removing the best 3 trades makes every coin-and-half negative; no average trade is
+  statistically different from zero.
+- Buying one hour later than the signal roughly halves BTC's second-half profit and turns ETH's
+  negative; with double fees (0.24% per side) ETH loses in both halves.
+- Against 2,000 random entries with the same number of trades, only BTC's second half stands out
+  (99th percentile); the other three sit inside the random range.
+- It is in the market about 3% of the time, so "beating buy and hold" in 2025-2026 mostly means
+  being in cash during a crash. In the 2023-2024 bull market it trailed holding by over 450 points.
+Treat it as an experiment to watch with fake money, nothing more. The settings were not re-tuned
+after these checks, because tuning on data already seen would only make the backtest look better.
 
 ## Paper-trading calm_trend
 

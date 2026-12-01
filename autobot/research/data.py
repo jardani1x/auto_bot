@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import csv
+import http.client
 import json
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -58,12 +58,22 @@ def clean(candles: list[Candle]) -> list[Candle]:
 
 
 def fetch_okx_candles(
-    base_url: str, inst_id: str, bar: str = "1H", days: int = 365, timeout: float = 15.0, pause: float = 0.15
+    base_url: str,
+    inst_id: str,
+    bar: str = "1H",
+    days: int = 365,
+    timeout: float = 15.0,
+    pause: float = 0.15,
+    endpoint: str = "history-candles",
 ) -> list[Candle]:
     """Download `days` of price history from OKX, 100 bars per request, oldest first.
 
     Uses OKX's public API, so no key is needed. Waits a little between requests to be polite.
+    `endpoint` is "history-candles" (years back) or "candles" (only about the last 1,440 bars;
+    the live bot uses it for just-finished hours, which it is meant for).
     """
+    if endpoint not in ("history-candles", "candles"):
+        raise DataError("endpoint must be history-candles or candles")
     if bar not in BAR_SECONDS:
         raise DataError(f"bar must be one of {', '.join(BAR_SECONDS)}")
     want_from = int(time.time() * 1000) - days * 86_400_000
@@ -73,12 +83,14 @@ def fetch_okx_candles(
         params = {"instId": inst_id, "bar": bar, "limit": "100"}
         if after is not None:
             params["after"] = str(after)  # return records older than this ts
-        url = f"{base_url.rstrip('/')}/api/v5/market/history-candles?{urllib.parse.urlencode(params)}"
+        url = f"{base_url.rstrip('/')}/api/v5/market/{endpoint}?{urllib.parse.urlencode(params)}"
         req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "autobot-research/0.1"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 page = parse_okx_candles(json.loads(resp.read().decode()))
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        # OSError covers network errors and timeouts; HTTPException a cut-off reply;
+        # ValueError covers replies that are not valid text or JSON.
+        except (OSError, http.client.HTTPException, ValueError) as exc:
             raise DataError(f"could not download candles: {exc}") from exc
         if not page:
             break
