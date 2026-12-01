@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autobot"
+version = "0.1.0"
+description = "Paper-trading bot for a Base DEX pool, with a local dashboard. Never signs transactions."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "eth-abi>=5,<7",
+    "eth-utils>=5,<7",
+    "eth-hash[pycryptodome]>=0.7,<1",
+    "fastapi>=0.110,<1",
+    "uvicorn>=0.29,<1",
+    "python-dotenv>=1,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27", "ruff>=0.5"]
+
+[project.scripts]
+autobot = "autobot.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["autobot*"]
+
+[tool.setuptools.package-data]
+"autobot.dashboard" = ["static/*"]

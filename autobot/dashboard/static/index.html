@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>autobot · paper</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #ffffff; --text: #1d1d1b; --muted: #6b6b66; --line: #e4e4df;
+    --pos: #1a7f4b; --neg: #c0392b; --accent: #2f5fd0; --warn-bg: #fff3cd; --warn-text: #7a5a00;
+    --danger: #c0392b; --danger-text: #fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --panel: #1e1e1c; --text: #ececea; --muted: #9a9a94; --line: #33332f;
+      --pos: #4cc38a; --neg: #ff6b5b; --accent: #7aa2ff; --warn-bg: #3a3000; --warn-text: #ffd866;
+      --danger: #ff6b5b; --danger-text: #141413;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 16px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: space-between; }
+  h1 { font-size: 18px; margin: 0; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600;
+           background: var(--warn-bg); color: var(--warn-text); margin-left: 8px; vertical-align: middle; }
+  .muted { color: var(--muted); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin: 16px 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+  .k { font-size: 12px; color: var(--muted); }
+  .v { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pos { color: var(--pos); } .neg { color: var(--neg); }
+  .charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 10px; }
+  svg { width: 100%; height: 160px; display: block; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child, td.l, th.l { text-align: left; }
+  .scroll { overflow-x: auto; }
+  h2 { font-size: 15px; margin: 20px 0 8px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); cursor: pointer;
+           background: var(--panel); color: var(--text); }
+  button.danger { background: var(--danger); color: var(--danger-text); border-color: var(--danger); }
+  .banner { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn-text); }
+  .hidden { display: none; }
+  .lvl-error { color: var(--neg); } .lvl-warn { color: var(--warn-text); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>autobot <span class="badge" id="mode">PAPER</span></h1>
+      <div class="muted" id="market">loading...</div>
+    </div>
+    <div>
+      <button id="killBtn" class="danger" type="button">Kill switch</button>
+    </div>
+  </header>
+  <div class="banner hidden" id="killBanner"></div>
+  <div class="banner hidden" id="simBanner">Prices are <b>simulated</b> (offline demo), not live market data.</div>
+  <div class="banner hidden" id="staleBanner"></div>
+
+  <section class="grid" id="kpis"></section>
+  <p class="muted" id="limits"></p>
+
+  <section class="charts">
+    <div class="card"><div class="k">Equity (USD)</div><svg id="eqChart" role="img" aria-label="Equity over time"></svg><div class="k" id="eqSpan"></div></div>
+    <div class="card"><div class="k" id="pxTitle">Price</div><svg id="pxChart" role="img" aria-label="Price over time"></svg><div class="k" id="pxSpan"></div></div>
+  </section>
+
+  <h2>Trades</h2>
+  <div class="card scroll"><table id="trades"><thead><tr>
+    <th class="l">Time (local)</th><th class="l">Side</th><th id="qtyHead">Qty</th><th>Fill price</th><th>Mid</th>
+    <th>Notional</th><th>Fees</th><th>Realized</th><th class="l">Reason</th></tr></thead><tbody></tbody></table></div>
+
+  <h2>Events</h2>
+  <div class="card scroll"><table id="events"><thead><tr><th class="l">Time (local)</th><th class="l">Level</th><th class="l">Message</th></tr></thead><tbody></tbody></table></div>
+  <p class="muted">Paper trading only. No transactions are signed or sent. Refreshes every 5 seconds.</p>
+</main>
+<script>
+"use strict";
+// Find an element on the page by its id, e.g. $("killBtn").
+const $ = (id) => document.getElementById(id);
+// Turn text from the server into a number (NaN if empty).
+const num = (s) => (s === null || s === undefined ? NaN : Number(s));
+// Format a number as money with commas, e.g. 1234.5 -> "1,234.50".
+const usd = (s, dp = 2) => { const n = num(s); return Number.isFinite(n) ? n.toLocaleString(undefined, {minimumFractionDigits: dp, maximumFractionDigits: dp}) : "–"; };
+// Like usd(), but adds a "+" in front of positive numbers.
+const signed = (s) => { const n = num(s); return (n > 0 ? "+" : "") + usd(s); };
+// Pick the colour style: green ("pos") for gains, red ("neg") for losses.
+const cls = (s) => (num(s) > 0 ? "pos" : num(s) < 0 ? "neg" : "");
+// Show a UTC time from the server in your own time zone.
+const localTime = (iso) => { const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString(); };
+
+// Make a new page element (like a table cell) holding plain text.
+function el(tag, text, className) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;   // textContent only: never innerHTML with data
+  if (className) e.className = className;
+  return e;
+}
+
+let killOn = false;
+
+// Fill in the top of the page: the number cards, banners and kill-switch button.
+function renderSummary(s) {
+  $("pxTitle").textContent = `${s.base_symbol} price (${s.quote_symbol})`;
+  $("qtyHead").textContent = `Qty ${s.base_symbol}`;
+  $("market").textContent = `${s.market} · strategy: ${s.strategy} · source: ${s.price_source || "none yet"} · last price ${s.last_price_ts ? localTime(s.last_price_ts) : "–"}`;
+  $("simBanner").classList.toggle("hidden", s.price_source !== "simulated");
+  const age = s.last_price_ts ? (Date.now() - new Date(s.last_price_ts)) / 1000 : null;
+  const stale = age === null || age > 180;
+  $("staleBanner").classList.toggle("hidden", !stale);
+  $("staleBanner").textContent = age === null ? "No prices yet. Is the bot running?" : `Last price is ${Math.round(age / 60)} min old. Is the bot running?`;
+  const tiles = [
+    ["Equity", usd(s.equity), ""],
+    ["Net P&L", signed(s.net_pnl), cls(s.net_pnl)],
+    ["Today P&L (UTC day)", signed(s.day_pnl), cls(s.day_pnl)],
+    ["Realized", signed(s.realized_pnl), cls(s.realized_pnl)],
+    ["Unrealized", signed(s.unrealized_pnl), cls(s.unrealized_pnl)],
+    ["Fees paid", usd(s.fees_paid), ""],
+    [`Cash (${s.quote_symbol})`, usd(s.cash), ""],
+    [`Position (${s.base_symbol})`, Number(s.position_qty).toFixed(6), ""],
+    ["Position value", usd(s.position_value), ""],
+    ["Avg entry", num(s.position_qty) > 0 ? usd(s.avg_entry) : "–", ""],
+    ["Last price", usd(s.last_price), ""],
+    ["Trades", String(s.trade_count), ""],
+  ];
+  const grid = $("kpis");
+  grid.replaceChildren(...tiles.map(([k, v, c]) => {
+    const card = el("div", undefined, "card");
+    card.append(el("div", k, "k"), el("div", v, "v " + c));
+    return card;
+  }));
+  const lim = s.limits;
+  $("limits").textContent = `Limits: $${usd(lim.max_trade_usd, 0)} per trade · $${usd(lim.max_position_usd, 0)} max position · $${usd(lim.daily_loss_limit_usd, 0)} daily loss, then the kill switch trips`;
+
+  killOn = !!s.kill_switch;
+  $("killBtn").textContent = killOn ? "Clear kill switch" : "Kill switch";
+  $("killBtn").className = killOn ? "" : "danger";
+  $("killBanner").classList.toggle("hidden", !killOn);
+  $("killBanner").textContent = killOn ? `Kill switch is ON. The bot will not trade. Reason: ${s.kill_reason || "–"}` : "";
+}
+
+// Fill a table: one row per item in `rows`, one cell per entry in `cols`.
+function renderTable(id, rows, cols) {
+  const body = $(id).querySelector("tbody");
+  body.replaceChildren(...rows.map((r) => {
+    const tr = el("tr");
+    cols.forEach(([fn, c]) => tr.append(el("td", fn(r), typeof c === "function" ? c(r) : c)));
+    return tr;
+  }));
+  if (!rows.length) { const tr = el("tr"); const td = el("td", "None yet", "l muted"); td.colSpan = cols.length; tr.append(td); body.append(tr); }
+}
+
+// Draw a simple line chart of `values`, with the highest and lowest value labelled.
+function lineChart(svg, values) {
+  const W = svg.clientWidth || 300, H = svg.clientHeight || 160, pad = 8, gutter = 64;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.replaceChildren();
+  if (values.length < 2) { const t = document.createElementNS("http://www.w3.org/2000/svg", "text"); t.setAttribute("x", 8); t.setAttribute("y", 20); t.setAttribute("fill", "currentColor"); t.textContent = "Not enough data yet"; svg.append(t); return; }
+  const lo = Math.min(...values), hi = Math.max(...values), span = hi - lo || 1;
+  const pts = values.map((v, i) => `${(pad + i * (W - gutter - pad) / (values.length - 1)).toFixed(1)},${(H - pad - (v - lo) / span * (H - 2 * pad)).toFixed(1)}`);
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+  path.setAttribute("points", pts.join(" "));
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "var(--accent)");
+  path.setAttribute("stroke-width", "2");
+  svg.append(path);
+  // Write a small number label at the right edge of the chart.
+  const label = (y, text) => { const t = document.createElementNS("http://www.w3.org/2000/svg", "text"); t.setAttribute("x", W - 4); t.setAttribute("y", y); t.setAttribute("text-anchor", "end"); t.setAttribute("font-size", "11"); t.setAttribute("fill", "var(--muted)"); t.textContent = text; svg.append(t); };
+  label(pad + 4, hi.toFixed(2)); label(H - pad, lo.toFixed(2));
+}
+
+// Ask the server for data at `url` and return it.
+async function getJSON(url) {
+  const r = await fetch(url, {cache: "no-store"});
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return r.json();
+}
+
+// Fetch everything from the server and redraw the page (runs every 5 seconds).
+async function refresh() {
+  try {
+    const [s, trades, equity, events] = await Promise.all([
+      getJSON("/api/summary"), getJSON("/api/trades?limit=100"), getJSON("/api/equity?limit=500"), getJSON("/api/events?limit=50"),
+    ]);
+    renderSummary(s);
+    renderTable("trades", trades, [
+      [(r) => localTime(r.ts), "l"],
+      [(r) => r.side.toUpperCase(), (r) => "l " + (r.side === "buy" ? "pos" : "neg")],
+      [(r) => Number(r.qty).toFixed(6), ""],
+      [(r) => usd(r.price), ""], [(r) => usd(r.mid), ""], [(r) => usd(r.notional), ""],
+      [(r) => usd(r.fee_usd, 4), ""],
+      [(r) => r.side === "sell" ? signed(r.realized_pnl) : "–", (r) => r.side === "sell" ? cls(r.realized_pnl) : ""],
+      [(r) => r.reason, "l"],
+    ]);
+    renderTable("events", events, [
+      [(r) => localTime(r.ts), "l"], [(r) => r.level, (r) => "l lvl-" + r.level], [(r) => r.message, "l"],
+    ]);
+    lineChart($("eqChart"), equity.map((r) => num(r.equity)));
+    lineChart($("pxChart"), equity.map((r) => num(r.mark)));
+    const span = equity.length ? `${localTime(equity[0].ts)} to ${localTime(equity[equity.length - 1].ts)}` : "";
+    $("eqSpan").textContent = span;
+    $("pxSpan").textContent = span;
+  } catch (e) {
+    $("staleBanner").classList.remove("hidden");
+    $("staleBanner").textContent = "Dashboard cannot reach its server: " + e.message;
+  }
+}
+
+// When the kill-switch button is clicked: flip the switch on the server, then refresh.
+$("killBtn").addEventListener("click", async () => {
+  const turningOn = !killOn;
+  const reason = turningOn ? "manual stop from dashboard" : "cleared from dashboard";
+  const r = await fetch("/api/kill", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({on: turningOn, reason})});
+  if (!r.ok) { $("staleBanner").classList.remove("hidden"); $("staleBanner").textContent = "Kill switch request failed: " + r.status; }
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
