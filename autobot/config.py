@@ -25,7 +25,7 @@ USDC_BASE = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 
 
 FEEDS = ("base_dex", "okx")
-STRATEGIES = ("sma_cross", "calm_trend")
+STRATEGIES = ("sma_cross", "calm_trend", "lower_wick")
 OKX_DEFAULT_URL = "https://www.okx.com"
 
 
@@ -109,10 +109,14 @@ class Settings:
     min_trade_usd: Decimal = Decimal(5)
     max_price_jump_pct: Decimal = Decimal(10)  # ignore a tick that moves more than this
 
-    # Strategy: "sma_cross" (placeholder) or "calm_trend" (the lab's near-miss; NOT proven)
+    # Strategy: "sma_cross" (placeholder), "calm_trend" or "lower_wick" (lab candidates; NOT proven)
     strategy: str = "sma_cross"
     calm_lookback_hours: int = 168  # [Guess] middle of the lab's grid (72, 168, 336)
     calm_er_min: Decimal = Decimal("0.2")  # [Guess] middle of the lab's grid (0.1, 0.2, 0.3)
+    # lower_wick (the lab's most consistent candidate; NOT proven). The lab picked k=3 (BTC) / 4 (ETH)
+    # and hold=24 on both; 3 and 24 are used here. Do not tune these on data you already looked at.
+    wick_k: Decimal = Decimal(3)
+    wick_hold_hours: int = 24
     sma_fast: int = 5
     sma_slow: int = 20
     target_position_usd: Decimal = Decimal(200)
@@ -130,6 +134,10 @@ class Settings:
             raise ConfigError("CALM_LOOKBACK_HOURS must be at least 2")
         if not 0 < self.calm_er_min < 1:
             raise ConfigError("CALM_ER_MIN must be between 0 and 1 (e.g. 0.2)")
+        if self.wick_k <= 0 or self.wick_hold_hours < 1:
+            raise ConfigError("WICK_K must be > 0 and WICK_HOLD_HOURS at least 1")
+        if self.strategy == "lower_wick" and self.feed != "okx":
+            raise ConfigError("STRATEGY=lower_wick needs FEED=okx (it uses OKX's hourly candles)")
         if self.sma_fast >= self.sma_slow:
             raise ConfigError("SMA_FAST must be smaller than SMA_SLOW")
         if self.max_trade_usd <= 0 or self.max_position_usd <= 0:
@@ -246,6 +254,8 @@ def load_settings(env: dict[str, str] | None = None, *, dotenv_path: str | Path 
         strategy=strategy,
         calm_lookback_hours=_int(env, "CALM_LOOKBACK_HOURS", 168),
         calm_er_min=_dec(env, "CALM_ER_MIN", "0.2"),
+        wick_k=_dec(env, "WICK_K", "3"),
+        wick_hold_hours=_int(env, "WICK_HOLD_HOURS", 24),
         sma_fast=_int(env, "SMA_FAST", 5),
         sma_slow=_int(env, "SMA_SLOW", 20),
         target_position_usd=_dec(env, "TARGET_POSITION_USD", "200"),

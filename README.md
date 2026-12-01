@@ -204,6 +204,26 @@ passes out of 100 verdicts; on synthetic trending data it found the momentum str
 it labels a strategy "overfit" when the trend exists only in the tuning half, and "only loses because
 of fees" when a profitable-before-fees strategy is run with high costs.
 
+## Paper-trading lower_wick (recommended to watch)
+
+`lower_wick` buys after an hour that plunged (its low was more than 3 times the usual hourly move
+below the last close) but then closed in the top 30% of the hour's range, and sells 24 hours later.
+It is the lab's most consistent candidate: on 4 years of OKX data it made money in both halves on
+both BTC and ETH, and the same plunge without the wick lost heavily. It still **failed the luck check**
+(0.02-0.05, 0.95 needed) with only 10-36 trades per half, so treat paper trading as the real test.
+
+```
+FEED=okx
+STRATEGY=lower_wick
+# OKX_INST_ID=BTC-USDT     # the default is ETH-USDT
+```
+
+The live decision is made by the same function the lab tested (a test checks they agree hour by
+hour). At the end of each hour the bot asks OKX for that hour's official candle; if OKX has not
+published it yet it uses the prices it saw itself (the Events table says which). On startup it loads
+about two weeks of hourly OKX candles so it can decide straight away. Trades go into
+`data/autobot-okx-lower_wick.sqlite3`. Expect few trades: about one or two a month per coin.
+
 ## Paper-trading calm_trend
 
 `calm_trend` was the lab's best near-miss on ETH-USDT: +12.5% on unseen data while holding lost

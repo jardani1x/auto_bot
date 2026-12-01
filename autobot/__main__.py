@@ -56,7 +56,7 @@ def cmd_run(s: Settings, simulate: bool, steps: int | None) -> int:
     Returns 0 when it stopped normally, 2 if the market looks wrong, 3 if prices can't be reached.
     """
     from .bot import Bot, warm_up_from_okx
-    from .strategy import CalmTrendStrategy
+    from .strategy import CalmTrendStrategy, LowerWickStrategy
 
     feed = make_feed(s, simulate)
     try:
@@ -71,8 +71,8 @@ def cmd_run(s: Settings, simulate: bool, steps: int | None) -> int:
     print(f"database: {Path(s.db_path).resolve()}")
     bot = Bot(s, feed, db, PaperBroker(s))
     print(f"strategy: {bot.strategy.name}")
-    if isinstance(bot.strategy, CalmTrendStrategy) and not simulate:
-        print("loading recent hourly prices from OKX for calm_trend...")
+    if isinstance(bot.strategy, (CalmTrendStrategy, LowerWickStrategy)) and not simulate:
+        print(f"loading recent hourly prices from OKX for {bot.strategy.name}...")
         warm_up_from_okx(bot.strategy, s, db)
     db.log("info", f"bot started (paper, feed={feed.source_name}, strategy={bot.strategy.name})")
     stop = threading.Event()

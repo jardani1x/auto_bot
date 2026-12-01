@@ -12,6 +12,7 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -23,33 +24,53 @@ from .portfolio import Portfolio
 from .prices import PriceFeed, PriceFeedError, PriceTick
 from .research.data import DataError, fetch_okx_candles
 from .risk import RiskManager
-from .strategy import CalmTrendStrategy, SmaCrossStrategy, Strategy
+from .strategy import CalmTrendStrategy, LowerWickStrategy, SmaCrossStrategy, Strategy
 
 log = logging.getLogger("autobot")
 
 
 def make_strategy(settings: Settings) -> Strategy:
-    """Build the strategy named by STRATEGY in your .env file (sma_cross or calm_trend)."""
+    """Build the strategy named by STRATEGY in your .env file (sma_cross, calm_trend or lower_wick)."""
     if settings.strategy == "calm_trend":
         return CalmTrendStrategy(settings.calm_lookback_hours, float(settings.calm_er_min))
+    if settings.strategy == "lower_wick":
+        return LowerWickStrategy(float(settings.wick_k), settings.wick_hold_hours, okx_hour_source(settings))
     return SmaCrossStrategy(settings.sma_fast, settings.sma_slow)
 
 
-def warm_up_from_okx(strategy: CalmTrendStrategy, settings: Settings, db: Database) -> None:
-    """Give calm_trend the last few days of hourly OKX prices, so it can decide straight away.
+def okx_hour_source(settings: Settings) -> Callable[[datetime], tuple[float, float, float] | None]:
+    """Make a function that fetches one finished hour's official candle (high, low, close) from OKX.
 
-    Without this it would need `lookback` hours (a week by default) of live prices first.
+    It returns None if OKX has not published that hour yet; the strategy then uses its own prices.
+    """
+
+    def fetch(hour: datetime) -> tuple[float, float, float] | None:
+        """Ask OKX for the 1-hour candle that started at `hour`."""
+        start_ms = int(hour.timestamp() * 1000)
+        days = max(1, math.ceil((time.time() * 1000 - start_ms) / 86_400_000) + 1)
+        for c in fetch_okx_candles(settings.okx_base_url, settings.okx_inst_id, "1H", days, timeout=10, pause=0.1):
+            if c.ts == start_ms:
+                return c.high, c.low, c.close
+        return None
+
+    return fetch
+
+
+def warm_up_from_okx(strategy: CalmTrendStrategy | LowerWickStrategy, settings: Settings, db: Database) -> None:
+    """Give an hourly strategy (calm_trend or lower_wick) recent hourly OKX candles, so it can decide at once.
+
+    Without this it would need days of live prices first (a week for lower_wick).
     If OKX cannot be reached it says so in the Events table and warms up from live prices instead.
     """
-    days = math.ceil((settings.calm_lookback_hours + 48) / 24)
+    days = math.ceil(strategy.history_hours / 24) + 1
     try:
         candles = fetch_okx_candles(settings.okx_base_url, settings.okx_inst_id, "1H", days)
     except DataError as exc:
-        db.log("warn", f"calm_trend warm-up from OKX failed ({exc}); warming up from live prices instead")
+        db.log("warn", f"{strategy.name} warm-up from OKX failed ({exc}); warming up from live prices instead")
         return
-    strategy.warm_up_closes(c.close for c in candles)
+    strategy.warm_up_candles(candles)
     state = "ready" if strategy.ready else "still warming up"
-    db.log("info", f"calm_trend loaded {len(candles)} hourly {settings.okx_inst_id} closes from OKX ({state})")
+    db.log("info", f"{strategy.name} loaded {len(candles)} hourly {settings.okx_inst_id} candles from OKX ({state})")
 
 
 @dataclass
@@ -93,7 +114,7 @@ class Bot:
             )
         self.pf: Portfolio = db.replay_portfolio(self.starting_cash)
         # Warm the SMA strategy from stored prices of the same source, so a restart does not reset signals.
-        # (calm_trend works on hourly prices instead; see warm_up_from_okx.)
+        # (calm_trend and lower_wick work on hourly prices instead; see warm_up_from_okx.)
         source = feed.source_name
         if isinstance(self.strategy, SmaCrossStrategy):
             warm = [Decimal(r["price"]) for r in db.recent_prices(settings.sma_slow) if r["source"] == source]
@@ -165,6 +186,8 @@ class Bot:
         self.last_price, self.last_price_ts = tick.price, tick.ts
         self.db.insert_price(tick.ts, tick.price, tick.source)
         target = self.strategy.update(tick.price, tick.ts)
+        for note in getattr(self.strategy, "pop_notes", list)():
+            self.db.log("info", note)  # e.g. lower_wick says which hourly bar it used
         kill = self.db.kill_switch_on()
         decision = self.risk.decide(target, self.pf, tick.price, self.day_pnl(tick.ts, tick.price), kill)
 
