@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>auto_bot dashboard</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1b1f24; --muted: #5d6673; --line: #e3e6ea;
+    --up: #137a3f; --down: #b42318; --accent: #2457c5; --warn-bg: #fff4d6; --warn-text: #6b4b00;
+    --chart: #2457c5; --chip: #eef1f5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1215; --card: #171b20; --text: #e7eaee; --muted: #9aa3ad; --line: #2a3038;
+      --up: #4cc38a; --down: #f97066; --accent: #7aa2ff; --warn-bg: #3a2f10; --warn-text: #f5d48a;
+      --chart: #7aa2ff; --chip: #222830;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1100px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; margin-bottom: 14px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; }
+  .chip { background: var(--chip); border-radius: 999px; padding: 2px 10px; font-size: 13px; color: var(--muted); }
+  .chip.mode-live { background: var(--down); color: #fff; }
+  .chip.mode-demo { background: var(--accent); color: #fff; }
+  .muted { color: var(--muted); }
+  .banner { background: var(--warn-bg); color: var(--warn-text); border-radius: 10px; padding: 10px 14px; margin: 0 0 14px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .card .label { font-size: 12px; color: var(--muted); }
+  .card .value { font-size: 20px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .card .sub { font-size: 12px; color: var(--muted); }
+  .up { color: var(--up); } .down { color: var(--down); }
+  .row { display: grid; grid-template-columns: 2fr 1fr; gap: 10px; margin-bottom: 14px; align-items: start; }
+  @media (max-width: 760px) { .row { grid-template-columns: 1fr; } }
+  svg { width: 100%; height: 200px; display: block; }
+  .gridlines { list-style: none; margin: 0; padding: 0; font-variant-numeric: tabular-nums; font-size: 13px; }
+  .gridlines li { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px dashed var(--line); }
+  .gridlines li.price { color: var(--accent); font-weight: 600; border-bottom: 1px solid var(--accent); }
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  td.reason { white-space: normal; min-width: 200px; }
+  th { color: var(--muted); font-weight: 500; }
+  .log { font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; max-height: 260px; overflow: auto; }
+  .log div { padding: 2px 0; border-bottom: 1px solid var(--line); }
+  .log .warn { color: var(--warn-text); } .log .error { color: var(--down); }
+  .note { font-size: 13px; color: var(--muted); margin-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>auto_bot</h1>
+    <span class="chip" id="mode">…</span>
+    <span class="chip" id="symbol">…</span>
+    <span class="muted" id="updated">Loading…</span>
+  </header>
+
+  <div id="banners"></div>
+
+  <section class="cards">
+    <div class="card"><div class="label">Price</div><div class="value" id="price">–</div><div class="sub" id="pricesub"></div></div>
+    <div class="card"><div class="label">Total value</div><div class="value" id="total">–</div><div class="sub" id="totalsub"></div></div>
+    <div class="card"><div class="label">Coins the bot holds</div><div class="value" id="pos">–</div><div class="sub" id="possub"></div></div>
+    <div class="card"><div class="label">Not yet sold: gain / loss</div><div class="value" id="unreal">–</div><div class="sub">If sold now (before fees)</div></div>
+    <div class="card"><div class="label">Locked-in profit</div><div class="value" id="real">–</div><div class="sub" id="realsub"></div></div>
+    <div class="card" id="holdcard" hidden><div class="label">If you had just bought and held</div><div class="value" id="hold">–</div><div class="sub" id="holdsub"></div></div>
+    <div class="card"><div class="label">Fees paid</div><div class="value" id="fees">–</div><div class="sub" id="tradecount"></div></div>
+  </section>
+
+  <section class="row">
+    <div class="card">
+      <h2>Total value over time</h2>
+      <svg id="chart" viewBox="0 0 600 200" preserveAspectRatio="none" role="img" aria-label="Total value over time"></svg>
+      <div class="sub muted" id="chartnote"></div>
+    </div>
+    <div class="card">
+      <h2 id="stratname">Strategy</h2>
+      <p id="stratsummary" class="muted" style="margin-top:0"></p>
+      <div id="stratextra"></div>
+      <p class="muted" id="limits" style="font-size:12px"></p>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:14px">
+    <h2>Trades</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Time</th><th>Side</th><th>Coins</th><th>Price</th><th>USDT</th><th>Fee</th><th>Profit</th><th>Why</th></tr></thead>
+        <tbody id="trades"><tr><td colspan="8" class="muted">No trades yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>What the bot has been doing</h2>
+    <div class="log" id="log"></div>
+  </section>
+
+  <p class="note">This bot follows a fixed plan. It does not predict prices, and past results do not promise future ones.
+  To stop all trading instantly, create an empty file named <b>STOP</b> in the bot's folder.</p>
+</main>
+
+<script>
+// Small helpers ----------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const money = (v, d = 2) => v == null ? "–" : Number(v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const signed = (v) => (v > 0 ? "+" : "") + money(v);
+const when = (t) => new Date(t * 1000).toLocaleString();
+function setSigned(el, v) { el.textContent = signed(v); el.className = "value " + (v > 0.005 ? "up" : v < -0.005 ? "down" : ""); }
+function el(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+
+// Draw the value line chart as simple SVG --------------------------------
+function drawChart(points) {
+  const svg = $("chart");
+  svg.replaceChildren();
+  if (points.length < 2) { $("chartnote").textContent = "The chart fills in as the bot runs (one point every 5 minutes)."; return; }
+  const vs = points.map(p => p.v), lo = Math.min(...vs), hi = Math.max(...vs), pad = (hi - lo) * 0.1 || 1;
+  const t0 = points[0].t, t1 = points[points.length - 1].t;
+  const x = t => ((t - t0) / (t1 - t0 || 1)) * 600, y = v => 195 - ((v - lo + pad) / (hi - lo + 2 * pad)) * 190;
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", points.map((p, i) => (i ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.v).toFixed(1)).join(" "));
+  path.setAttribute("fill", "none"); path.setAttribute("stroke", "var(--chart)"); path.setAttribute("stroke-width", "2");
+  path.setAttribute("vector-effect", "non-scaling-stroke");
+  svg.appendChild(path);
+  $("chartnote").textContent = `From ${when(t0)} to ${when(t1)}. Low ${money(lo)}, high ${money(hi)}.`;
+}
+
+// Fill the page with the latest data -------------------------------------
+function render(d) {
+  $("mode").textContent = d.mode === "paper" ? "Paper (pretend money)" : d.mode === "demo" ? "OKX demo (practice money)" : "LIVE (real money)";
+  $("mode").className = "chip mode-" + d.mode;
+  $("symbol").textContent = d.symbol;
+  const age = d.last_check_at ? Math.round(d.now - d.last_check_at) : null;
+  $("updated").textContent = age == null ? "Waiting for the first check…" : `Last check ${age} s ago`;
+
+  const banners = $("banners"); banners.replaceChildren();
+  if (d.stopped) banners.appendChild(el("div", "STOP file found: trading is paused. Delete the STOP file to resume.", "banner"));
+  if (age != null && age > d.check_every_seconds * 3 + 30) banners.appendChild(el("div", "The bot has not checked in for a while. Is it still running?", "banner"));
+  if (d.strategy.warning) banners.appendChild(el("div", d.strategy.warning, "banner"));
+
+  $("price").textContent = money(d.price);
+  $("pricesub").textContent = `${d.quote} per ${d.base}`;
+  const total = d.cash == null ? null : d.cash + d.position_value;
+  $("total").textContent = money(total);
+  $("totalsub").textContent = d.paper_start != null && total != null
+    ? `Started with ${money(d.paper_start)} (${signed(total - d.paper_start)})`
+    : (d.mode === "paper" ? "" : "USDT free on OKX + coins the bot bought");
+  $("pos").textContent = money(d.position_qty, 6);
+  $("possub").textContent = `Cost ${money(d.position_cost)}, worth ${money(d.position_value)}`;
+  setSigned($("unreal"), d.unrealized_pnl);
+  setSigned($("real"), d.realized_pnl);
+  $("realsub").textContent = d.sells ? `${d.winning_sells} of ${d.sells} sells made money` : "Only sells lock in profit";
+  $("holdcard").hidden = d.hold_value == null;
+  if (d.hold_value != null && total != null) {
+    $("hold").textContent = money(d.hold_value);
+    const diff = total - d.hold_value;
+    $("holdsub").textContent = `The bot is ${diff >= 0 ? "ahead by" : "behind by"} ${money(Math.abs(diff))}`;
+  }
+  $("fees").textContent = money(d.fees);
+  $("tradecount").textContent = `${d.buys} buys, ${d.sells} sells`;
+
+  drawChart(d.history);
+
+  $("stratname").textContent = d.strategy.name;
+  $("stratsummary").textContent = d.strategy.summary;
+  const extra = $("stratextra"); extra.replaceChildren();
+  if (d.strategy.next_buy_at) {
+    extra.appendChild(el("p", "Next buy: " + when(d.strategy.next_buy_at)));
+  }
+  if (d.strategy.lines) {
+    const ul = el("ul", null, "gridlines");
+    const lines = [...d.strategy.lines].reverse();
+    let placed = false;
+    for (const ln of lines) {
+      if (!placed && d.price >= ln.price) { const li = el("li", null, "price"); li.append(el("span", "Price now"), el("span", money(d.price))); ul.appendChild(li); placed = true; }
+      const li = el("li"); li.append(el("span", money(ln.price)), el("span", ln.holding ? "holding a slice" : "–", ln.holding ? "up" : "muted")); ul.appendChild(li);
+    }
+    if (!placed) { const li = el("li", null, "price"); li.append(el("span", "Price now"), el("span", money(d.price))); ul.appendChild(li); }
+    extra.appendChild(ul);
+  }
+  $("limits").textContent = `Safety limits: max ${money(d.limits.max_order, 0)} per order, ${money(d.limits.max_daily, 0)} per day, ${money(d.limits.max_total, 0)} in coins at once.`;
+
+  const tbody = $("trades"); tbody.replaceChildren();
+  if (!d.recent_trades.length) { const tr = el("tr"); const td = el("td", "No trades yet.", "muted"); td.colSpan = 8; tr.appendChild(td); tbody.appendChild(tr); }
+  for (const t of d.recent_trades) {
+    const tr = el("tr");
+    tr.append(el("td", when(t.ts)), el("td", t.side.toUpperCase(), t.side === "buy" ? "" : "up"),
+      el("td", Number(t.qty).toPrecision(6)), el("td", money(t.price)), el("td", money(t.usdt)), el("td", money(t.fee_usdt, 4)),
+      el("td", t.realized_pnl == null ? "–" : signed(t.realized_pnl), t.realized_pnl > 0 ? "up" : t.realized_pnl < 0 ? "down" : ""),
+      el("td", t.reason, "reason"));
+    tbody.appendChild(tr);
+  }
+
+  const log = $("log"); log.replaceChildren();
+  for (const e of d.events) log.appendChild(el("div", `${when(e.ts)}  ${e.message}`, e.level));
+}
+
+// Ask the bot for new data every 10 seconds ------------------------------
+async function refresh() {
+  try {
+    const r = await fetch("/api/status", {cache: "no-store"});
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    render(d);
+  } catch (err) {
+    $("updated").textContent = "Cannot reach the bot (" + err.message + "). Is it running?";
+  }
+}
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>
