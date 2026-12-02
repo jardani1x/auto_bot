@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -58,6 +59,31 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")  # lets the dashboard read while the bot writes
         self.db.executescript(SCHEMA)
         self.db.commit()
+        self._batch_depth = 0
+
+    def _commit(self) -> None:
+        """Save changes to disk now, unless we are inside a `batch()` block."""
+        if self._batch_depth == 0:
+            self.db.commit()
+
+    @contextmanager
+    def batch(self):
+        """Group several changes so they are saved all together or not at all.
+
+        Used when recording a trade: the trade, the new balances and the strategy's
+        bookkeeping must never be half-saved (e.g. if the power goes out).
+        """
+        self._batch_depth += 1
+        try:
+            yield
+        except BaseException:
+            self._batch_depth -= 1
+            if self._batch_depth == 0:
+                self.db.rollback()
+            raise
+        self._batch_depth -= 1
+        if self._batch_depth == 0:
+            self.db.commit()
 
     def close(self) -> None:
         """Close the database file."""
@@ -77,7 +103,7 @@ class Store:
             "ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             (name, json.dumps(value)),
         )
-        self.db.commit()
+        self._commit()
 
     # ---- log of what happened ----
 
@@ -88,7 +114,7 @@ class Store:
         self.db.execute(
             "INSERT INTO events(ts, level, message) VALUES(?, ?, ?)", (time.time(), level, message)
         )
-        self.db.commit()
+        self._commit()
 
     def recent_events(self, limit: int = 30) -> list:
         """The newest log lines, newest first."""
@@ -105,7 +131,7 @@ class Store:
             ":fee_usdt, :reason, :realized_pnl, :order_id)",
             {"realized_pnl": None, "order_id": "", **trade},
         )
-        self.db.commit()
+        self._commit()
         return cur.lastrowid
 
     def recent_trades(self, limit: int = 50) -> list:
@@ -146,7 +172,7 @@ class Store:
             "INSERT OR REPLACE INTO snapshots(ts, price, usdt, coin, value) VALUES(?, ?, ?, ?, ?)",
             (ts, price, usdt, coin, usdt + coin * price),
         )
-        self.db.commit()
+        self._commit()
 
     def snapshots(self, limit: int = 2000) -> list:
         """Balance history, oldest first (the newest `limit` points)."""

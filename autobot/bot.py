@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 
-from .broker import make_broker
+from .broker import make_broker, new_client_id
 from .okx import OkxClient, OkxError, OrderStatusUnknown
 from .safety import Safety
 from .strategies import make_strategy
@@ -62,6 +62,9 @@ class Bot:
             # Remembered once, so the dashboard can compare with "just buying and holding".
             self.store.set("first_price", price)
 
+        if not self._settle_pending_order(now):
+            return
+
         problem = self.safety.price_problem(price, quote["ts"], now)
         if problem:
             self.store.log(f"Not trading this check: {problem}", "warn")
@@ -78,7 +81,6 @@ class Bot:
 
     def _do(self, action: dict, price: float, now: float) -> None:
         """Check one action against the safety rules, then carry it out and record it."""
-        s = self.settings
         if action["side"] == "sell":
             # Never sell more than this bot bought (protects coins you already owned).
             action["qty"] = min(action["qty"], self.store.get("position_qty", 0.0))
@@ -98,16 +100,30 @@ class Bot:
             self.strategy.after(action, "blocked", None, now)
             return
 
+        # Note the order BEFORE sending it. If the bot is stopped or crashes before the
+        # result is saved, the next check finds this note and asks OKX what happened,
+        # instead of placing the order again.
+        client_id = new_client_id(action["side"])
+        self.store.set("pending_order", {"client_id": client_id, "action": action, "ts": now})
         try:
-            if action["side"] == "buy":
-                fill = self.broker.buy(action["usdt"], price)
-            else:
-                fill = self.broker.sell(action["qty"], price)
+            # Everything from sending the order to saving the result is one "batch":
+            # it is saved completely or (if something breaks) not at all.
+            with self.store.batch():
+                if action["side"] == "buy":
+                    fill = self.broker.buy(action["usdt"], price, client_id)
+                else:
+                    fill = self.broker.sell(action["qty"], price, client_id)
+                if fill is None:
+                    self.store.set("pending_order", None)
+                    self.strategy.after(action, "blocked", None, now)
+                    return
+                self._save_fill(action, fill, now)
         except OrderStatusUnknown as exc:
+            # Keep the note: the next check will ask OKX again before doing anything else.
             self.store.log(str(exc), "error")
-            self.strategy.after(action, "blocked", None, now)
             return
         except OkxError as exc:
+            self.store.set("pending_order", None)
             if exc.code:
                 # OKX clearly said no (e.g. order too small, not enough balance). Retrying the
                 # same order every minute would only repeat the error, so skip this one.
@@ -117,11 +133,13 @@ class Bot:
                 # No answer (internet problem): nothing happened, so try again next check.
                 self.store.log(f"{action['side'].capitalize()} failed, will retry: {exc}", "error")
                 self.strategy.after(action, "failed", None, now)
-            return
-        if fill is None:
-            self.strategy.after(action, "blocked", None, now)
-            return
 
+    def _save_fill(self, action: dict, fill: dict, now: float) -> None:
+        """Record a finished order: position, trade row, strategy state, log line.
+
+        Call this inside `store.batch()` so it is all saved together.
+        """
+        s = self.settings
         realized = None
         if action["side"] == "buy":
             self._record_buy(fill)
@@ -142,11 +160,37 @@ class Bot:
             }
         )
         self.strategy.after(action, "filled", fill, now)
+        self.store.set("pending_order", None)
         pnl = f", profit {realized:+.2f} USDT" if realized is not None else ""
         self.store.log(
             f"{action['side'].upper()} {fill['qty']:.8g} {s.base_coin} at {fill['price']:,.2f} "
             f"({fill['usdt']:.2f} USDT, fee {fill['fee_usdt']:.4f}){pnl}. {action['reason']}"
         )
+
+    def _settle_pending_order(self, now: float) -> bool:
+        """Sort out an order whose result was never saved. True = safe to trade again."""
+        pending = self.store.get("pending_order")
+        if not pending:
+            return True
+        try:
+            fill = self.broker.lookup(pending["client_id"])
+        except OkxError as exc:
+            self.store.log(
+                f"Still checking order {pending['client_id']} with OKX ({exc}). "
+                "No new orders until it is sorted out.",
+                "warn",
+            )
+            return False
+        action = pending["action"]
+        with self.store.batch():
+            if fill is None:
+                self.store.set("pending_order", None)
+                self.store.log(f"Order {pending['client_id']} never happened on OKX; nothing to record.")
+                self.strategy.after(action, "blocked", None, now)
+            else:
+                self.store.log(f"Found order {pending['client_id']} on OKX; recording it now.", "warn")
+                self._save_fill(action, fill, pending.get("ts", now))
+        return True
 
     # ----- run until stopped -----
 

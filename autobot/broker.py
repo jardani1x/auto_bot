@@ -18,7 +18,12 @@ import math
 import time
 import uuid
 
-from .okx import OkxClient, OkxError, OrderStatusUnknown
+from .okx import ORDER_NOT_FOUND, OkxClient, OkxError, OrderStatusUnknown
+
+
+def new_client_id(side: str) -> str:
+    """A unique label for an order (OKX allows letters and digits, max 32)."""
+    return f"ab{side[0]}{uuid.uuid4().hex[:24]}"
 
 
 class PaperBroker:
@@ -36,7 +41,11 @@ class PaperBroker:
         """Pretend USDT and coin balances."""
         return {"usdt": self.store.get("paper_usdt", 0.0), "coin": self.store.get("paper_coin", 0.0)}
 
-    def buy(self, usdt_amount: float, price: float) -> dict | None:
+    def lookup(self, client_id: str) -> dict | None:
+        """Paper orders are saved together with their trade, so a lost one never happened."""
+        return None
+
+    def buy(self, usdt_amount: float, price: float, client_id: str = "") -> dict | None:
         """Pretend to spend `usdt_amount` at a slightly worse price than `price`."""
         cash = self.store.get("paper_usdt", 0.0)
         if usdt_amount > cash + 1e-9:
@@ -54,7 +63,7 @@ class PaperBroker:
             "order_id": "",
         }
 
-    def sell(self, qty: float, price: float) -> dict | None:
+    def sell(self, qty: float, price: float, client_id: str = "") -> dict | None:
         """Pretend to sell `qty` coins at a slightly worse price than `price`."""
         held = self.store.get("paper_coin", 0.0)
         qty = min(qty, held)
@@ -88,25 +97,36 @@ class OkxBroker:
         free = self.client.balances([self.settings.quote_coin])
         return {"usdt": free[self.settings.quote_coin], "coin": self.store.get("position_qty", 0.0)}
 
-    def _new_client_id(self, side: str) -> str:
-        """A unique label for an order (OKX allows letters and digits, max 32)."""
-        return f"ab{side[0]}{uuid.uuid4().hex[:24]}"
-
     def _wait_for_fill(self, client_id: str, order_id: str) -> dict:
-        """Ask OKX about the order until it is finished (market orders take about 1 s)."""
+        """Ask OKX about the order until it is finished (market orders take about 1 s).
+
+        If it is still open after ~10 s, the rest is cancelled, so the amount we
+        record is final and nothing can fill later without the bot knowing.
+        """
+        done = ("filled", "canceled", "mmp_canceled")
         info = {}
         for _ in range(10):
             info = self.client.order(self.settings.symbol, order_id=order_id, client_id=client_id)
-            if info["state"] in ("filled", "canceled", "mmp_canceled"):
+            if info["state"] in done:
                 break
             self.sleep(1)
+        if info.get("state") not in done:
+            self.client.cancel(self.settings.symbol, info["order_id"])
+            for _ in range(5):
+                self.sleep(1)
+                info = self.client.order(self.settings.symbol, order_id=info["order_id"])
+                if info["state"] in done:
+                    break
+            else:
+                raise OrderStatusUnknown(
+                    f"Order {client_id} is still open on OKX after cancelling. Check OKX."
+                )
         if info.get("qty", 0) <= 0:
             raise OkxError(f"Order {order_id or client_id} did not fill (state: {info.get('state')}).")
         return info
 
-    def _place(self, side: str, amount: float) -> dict:
+    def _place(self, side: str, amount: float, client_id: str) -> dict:
         """Place a market order safely, even if the internet drops mid-way."""
-        client_id = self._new_client_id(side)
         try:
             order_id = self.client.market_order(self.settings.symbol, side, amount, client_id)
         except OkxError as exc:
@@ -121,7 +141,7 @@ class OkxBroker:
             except OkxError:
                 raise OrderStatusUnknown(
                     f"Order {client_id} was sent but OKX never confirmed it ({exc}). "
-                    "Check your OKX order history. The bot will NOT retry it, so it cannot buy twice."
+                    "The bot will not place another order until it finds out what happened."
                 ) from None
         return self._wait_for_fill(client_id, order_id)
 
@@ -142,11 +162,24 @@ class OkxBroker:
             "order_id": info.get("order_id", ""),
         }
 
-    def buy(self, usdt_amount: float, price: float) -> dict | None:
-        """Spend `usdt_amount` USDT at market price."""
-        return self._to_fill(self._place("buy", usdt_amount))
+    def lookup(self, client_id: str) -> dict | None:
+        """Find out what happened to an order we lost track of.
 
-    def sell(self, qty: float, price: float) -> dict | None:
+        Returns the fill, or None if OKX has no such order (so nothing happened).
+        Raises OkxError if OKX cannot be reached right now.
+        """
+        try:
+            return self._to_fill(self._wait_for_fill(client_id, ""))
+        except OkxError as exc:
+            if exc.code == ORDER_NOT_FOUND or "did not fill" in str(exc):
+                return None
+            raise
+
+    def buy(self, usdt_amount: float, price: float, client_id: str = "") -> dict | None:
+        """Spend `usdt_amount` USDT at market price."""
+        return self._to_fill(self._place("buy", usdt_amount, client_id or new_client_id("buy")))
+
+    def sell(self, qty: float, price: float, client_id: str = "") -> dict | None:
         """Sell `qty` coins at market price (rounded down to what OKX allows)."""
         rules = self.client.instrument(self.settings.symbol)
         step = rules["qty_step"]
@@ -156,7 +189,7 @@ class OkxBroker:
                 f"Skipped sell: {qty:g} is below OKX's minimum of {rules['min_qty']:g}.", "warn"
             )
             return None
-        return self._to_fill(self._place("sell", qty))
+        return self._to_fill(self._place("sell", qty, client_id or new_client_id("sell")))
 
 
 def make_broker(store, settings):

@@ -22,6 +22,9 @@ BASE_URL = "https://www.okx.com"
 
 # Plain-English hints for the OKX error codes beginners hit most often when
 # setting up a key. OKX's own message is always shown too.
+# OKX's code for "Order does not exist" when looking an order up.
+ORDER_NOT_FOUND = "51603"
+
 KEY_ERROR_HINTS = {
     "50101": "This key belongs to the other environment. Demo keys only work with MODE=demo, "
     "real keys only with MODE=live.",
@@ -187,6 +190,12 @@ class OkxClient:
         }
         data = self._request("POST", "/api/v5/trade/order", body=body, private=True)
         return data[0]["ordId"]
+
+    def cancel(self, symbol: str, order_id: str) -> None:
+        """Cancel whatever is left of an order that has not finished filling."""
+        self._request(
+            "POST", "/api/v5/trade/cancel-order", body={"instId": symbol, "ordId": order_id}, private=True
+        )
 
     def order(self, symbol: str, order_id: str = "", client_id: str = "") -> dict:
         """Look up an order (by OKX id or by our own label): coins filled, price, fee, state."""

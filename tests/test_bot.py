@@ -286,7 +286,7 @@ class OkxBrokerTests(TempDirTest):
         class RefusingBroker(PaperBroker):
             error = OkxError("Order amount too small", code="51020")
 
-            def buy(self, usdt, price):
+            def buy(self, usdt, price, client_id=""):
                 self.calls = getattr(self, "calls", 0) + 1
                 raise self.error
 
@@ -303,6 +303,50 @@ class OkxBrokerTests(TempDirTest):
         bot.tick(T0 + DAY)
         bot.tick(T0 + DAY + 60)
         self.assertEqual(broker.calls, 3)  # network error: retried on the next check
+
+    def test_unconfirmed_order_found_later_is_recorded_once(self):
+        class SlowOkx(FakeOkx):
+            reachable = False
+
+            def order(self, symbol, order_id="", client_id=""):
+                if not self.reachable:
+                    raise OkxError("still no internet")
+                return super().order(symbol, order_id, client_id)
+
+        fake = SlowOkx(fail_place=True)
+        s = Settings(mode="demo", okx_api_key="k", okx_api_secret="s", okx_api_passphrase="p")
+        broker = OkxBroker(self.store, s, client=fake, sleep=lambda x: None)
+        prices = FakePrices(100.0)
+        bot = Bot(s, self.store, prices=prices, broker=broker,
+                  safety=Safety(self.store, s, stop_file=self.dir / "STOP"))
+        bot.tick(T0)
+        self.assertIsNotNone(self.store.get("pending_order"))
+        fake.reachable = True
+        prices.now = T0 + 60
+        bot.tick(T0 + 60)
+        self.assertEqual(len(fake.placed), 1)
+        self.assertEqual(len(self.store.recent_trades()), 1)
+        self.assertIsNone(self.store.get("pending_order"))
+        self.assertGreater(DcaStrategy(self.store, s).next_buy_at(), T0)  # schedule moved on
+
+    def test_order_still_open_is_cancelled_and_final_amount_used(self):
+        class PartialOkx(FakeOkx):
+            cancelled = False
+
+            def order(self, symbol, order_id="", client_id=""):
+                info = super().order(symbol, order_id, client_id)
+                if not self.cancelled:
+                    return {**info, "state": "partially_filled", "qty": 0.001}
+                return {**info, "state": "canceled", "qty": 0.0015}
+
+            def cancel(self, symbol, order_id):
+                self.cancelled = True
+
+        fake = PartialOkx()
+        b = OkxBroker(self.store, Settings(mode="demo"), client=fake, sleep=lambda s: None)
+        fill = b.sell(0.002, 50000)
+        self.assertTrue(fake.cancelled)
+        self.assertAlmostEqual(fill["qty"], 0.0015)
 
     def test_balance_counts_only_coins_the_bot_bought(self):
         self.store.set("position_qty", 0.5)
@@ -473,6 +517,25 @@ class GridTests(TempDirTest):
 
 
 class BotTests(TempDirTest):
+    def test_crash_while_saving_leaves_nothing_half_saved(self):
+        bot, prices = self.make_bot(Settings(paper_start_usdt=100), 100.0)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("power cut")
+
+        bot.strategy.after = boom
+        with self.assertRaises(RuntimeError):
+            bot.tick(T0)
+        # The paper wallet, position and trades are all unchanged.
+        self.assertEqual(self.store.get("paper_usdt"), 100)
+        self.assertEqual(self.store.get("position_qty", 0.0), 0.0)
+        self.assertEqual(self.store.recent_trades(), [])
+        self.assertIsNotNone(self.store.get("pending_order"))
+        # Next check sorts out the note before doing anything else.
+        bot.strategy = DcaStrategy(self.store, bot.settings)
+        bot.tick(T0 + 60)
+        self.assertIsNone(self.store.get("pending_order"))
+
     def test_price_feed_down_does_not_crash_or_trade(self):
         bot, prices = self.make_bot(Settings(), None)
         bot.tick(T0)
