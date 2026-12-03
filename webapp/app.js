@@ -246,9 +246,6 @@
       impact = S.priceImpactBps(small, smallOut, amountIn, best.amountOut);
     } catch (e) { impact = null; }
     const minOut = S.applySlippage(best.amountOut, state.slippageBps);
-    // USD size of the trade, for the real-money cap (USDC counted as $1).
-    const usdcSide = t.inIsEth ? best.amountOut : amountIn;
-    const usdSize = Number(ethers.formatUnits(usdcSide, net.usdc.decimals));
     // Pool price of 1 ETH in USDC, taken from the tiny quote so it shows the
     // pool's price before your own trade moves it (pool fee included).
     let poolPrice = null;
@@ -256,6 +253,18 @@
       const ethPart = Number(ethers.formatUnits(t.inIsEth ? small : smallOut, 18));
       const usdPart = Number(ethers.formatUnits(t.inIsEth ? smallOut : small, net.usdc.decimals));
       poolPrice = ethPart > 0 ? usdPart / ethPart : null;
+    }
+    // USD size of the trade, for the real-money cap (USDC counted as $1).
+    // For a sell we value the ETH you put in at the pool price BEFORE your
+    // trade, and also look at what comes out, and use the bigger of the two,
+    // so a high-impact trade cannot slip under the cap.
+    let usdSize;
+    if (t.inIsEth) {
+      const outUsd = Number(ethers.formatUnits(best.amountOut, net.usdc.decimals));
+      const inUsd = poolPrice ? Number(ethers.formatEther(amountIn)) * poolPrice : Infinity;
+      usdSize = Math.max(outUsd, inUsd);
+    } else {
+      usdSize = Number(ethers.formatUnits(amountIn, net.usdc.decimals));
     }
     return { side: state.side, net, amountIn, decIn, decOut, fee: best.fee, amountOut: best.amountOut, minOut, impact, usdSize, poolPrice, t };
   }
@@ -344,7 +353,12 @@
 
   // Run one trade from start to finish (approve if needed, then swap).
   async function doTrade() {
-    const net = state.net;
+    const net = state.net, account = state.account;
+    // If the network or account changes mid-trade, stop: every number below
+    // belongs to the network and account the trade started on.
+    const assertUnchanged = () => {
+      if (state.net !== net || state.account !== account) throw new Error("The network or account changed during the trade. Nothing more was sent; check and press the button again.");
+    };
     say("Getting a fresh quote…");
     // Always re-quote right before sending, so the minimum is based on now.
     const q = await computeQuote();
@@ -367,8 +381,10 @@
         // The approval took time; the price may have moved. Quote again and
         // re-check every rule before asking for the swap itself.
         say("Approved ✓ Getting a fresh quote…", "warn");
+        assertUnchanged();
         const again = await computeQuote();
-        if (again.amountIn !== q.amountIn || again.side !== q.side) throw new Error("The amount changed during approval. Press the button again.");
+        assertUnchanged();
+        if (again.net !== net || again.amountIn !== q.amountIn || again.side !== q.side) throw new Error("The amount changed during approval. Press the button again.");
         Object.assign(q, again);
         state.quote = q; render();
         const reason2 = blockReason(q);
@@ -376,9 +392,12 @@
       }
     }
 
+    assertUnchanged();
+    if (q.net !== net) throw new Error("The network changed. Press the button again.");
+    const deadline = nowSec() + CFG.deadlineMinutes * 60;
     const tx = S.buildSwapTx({
       side: q.side, net, amountIn: q.amountIn, minOut: q.minOut, fee: q.fee,
-      user: state.account, deadline: nowSec() + CFG.deadlineMinutes * 60,
+      user: account, deadline,
     });
     say((q.t.inIsEth ? "" : "Step 2 of 2: ") + "Confirm the swap in MetaMask…", "warn");
     const sent = await signer.sendTransaction(tx);
@@ -390,8 +409,18 @@
     };
     addHistory(entry);
     sayLink("Sent. Waiting to be mined…", net.explorer + "/tx/" + sent.hash, "view", "warn");
+    // Wait until a little after the trade's deadline at most. If it is still
+    // not mined by then, leave it "pending"; the app checks it again later.
+    const waitMs = (deadline - nowSec() + 120) * 1000;
     let receipt = null;
-    try { receipt = await sent.wait(); } catch (e) { receipt = e && e.receipt; }
+    try { receipt = await sent.wait(1, waitMs); } catch (e) {
+      receipt = e && e.receipt;
+      if (!receipt) {
+        sayLink("Not mined yet. It will cancel itself after its deadline; the list updates when it settles.", net.explorer + "/tx/" + sent.hash, "check", "warn");
+        await refreshBalances();
+        return;
+      }
+    }
     entry.status = receipt && receipt.status === 1 ? "done" : "failed";
     updateHistory(entry);
     if (entry.status === "done") sayLink("Trade done ✓", net.explorer + "/tx/" + sent.hash, "view on explorer", "ok");
@@ -615,6 +644,8 @@
     if (state.busy) label = "Working…";
     btn.textContent = label;
     btn.disabled = disabled;
+    // No network switching while a trade is in progress.
+    $("networkSel").disabled = state.busy;
   }
 
   // Show the "open in MetaMask" banner with a link for this exact page.
