@@ -1,7 +1,12 @@
-"""The two trading plans. Neither one tries to guess where the price goes next.
+"""The trading plans ("strategies"). Pick one with STRATEGY= in your .env file.
+
+  ma_cross  buy when a fast moving average crosses above a slow one, sell when it
+            crosses back below (a basic "signal" bot)
+  dca       buy a fixed amount on a schedule, never sells
+  grid      buy a slice each time price falls to a line, sell it one line higher
 
 Each strategy has three jobs:
-  plan(price, now)        -> list of actions it wants (buy/sell), maybe empty
+  plan(price, now, candles) -> list of actions it wants (buy/sell), maybe empty
   after(action, outcome)  -> told how each action went: "filled", "blocked" or "failed"
   describe(price, now)    -> plain facts for the dashboard
 
@@ -33,7 +38,7 @@ class DcaStrategy:
         """When the next scheduled buy is due (0 = right away)."""
         return float(self.store.get("dca_next_buy_at", 0))
 
-    def plan(self, price: float, now: float) -> list:
+    def plan(self, price: float, now: float, candles: list | None = None) -> list:
         """Ask for one buy when the timer is due, otherwise nothing."""
         if now < self.next_buy_at():
             return []
@@ -112,7 +117,7 @@ class GridStrategy:
 
     # ----- the three strategy jobs -----
 
-    def plan(self, price: float, now: float) -> list:
+    def plan(self, price: float, now: float, candles: list | None = None) -> list:
         """Work out which slices to buy or sell at this price."""
         actions = []
         lots = self.lots()
@@ -214,6 +219,137 @@ class GridStrategy:
         }
 
 
+def sma(values: list, period: int) -> float | None:
+    """Simple moving average: the average of the last `period` values (None if too few)."""
+    if period <= 0 or len(values) < period:
+        return None
+    return sum(values[-period:]) / period
+
+
+def sma_line(candles: list, period: int) -> list:
+    """The moving average at every candle, as chart points [{time, value}]."""
+    points, running = [], 0.0
+    for i, candle in enumerate(candles):
+        running += candle["close"]
+        if i >= period:
+            running -= candles[i - period]["close"]
+        if i >= period - 1:
+            points.append({"time": candle["time"], "value": running / period})
+    return points
+
+
+class MaCrossStrategy:
+    """Moving-average crossover: a basic signal bot.
+
+    On every finished candle it compares two averages of the closing price:
+      * fast (e.g. last 20 candles) reacts quickly
+      * slow (e.g. last 50 candles) reacts slowly
+    Fast crosses ABOVE slow -> buy MA_TRADE_USDT.
+    Fast crosses BELOW slow -> sell what this strategy bought.
+
+    Honest warning: in sideways markets the averages cross back and forth often,
+    and each round trip pays fees twice. A rule this simple usually does not beat
+    just holding. Watch the "If you had just bought and held" card.
+    """
+
+    name = "ma_cross"
+
+    def __init__(self, store, settings):
+        """Remember where saved values live and the chosen average lengths."""
+        self.store = store
+        self.settings = settings
+
+    def holding(self) -> bool:
+        """True while this strategy owns coins from a buy signal."""
+        return bool(self.store.get("ma_holding", False))
+
+    def plan(self, price: float, now: float, candles: list | None = None) -> list:
+        """Look at the newest FINISHED candle once, and buy or sell if the averages crossed."""
+        s = self.settings
+        closed = [c for c in (candles or []) if c["closed"]]
+        if len(closed) < s.ma_slow + 1:
+            return []  # not enough history yet (or the candle download failed)
+        newest = closed[-1]["time"]
+        if self.store.get("ma_last_candle") == newest:
+            return []  # this candle was already checked
+        self.store.set("ma_last_candle", newest)
+
+        closes = [c["close"] for c in closed]
+        fast_now, slow_now = sma(closes, s.ma_fast), sma(closes, s.ma_slow)
+        fast_before, slow_before = sma(closes[:-1], s.ma_fast), sma(closes[:-1], s.ma_slow)
+        crossed_up = fast_before <= slow_before and fast_now > slow_now
+        crossed_down = fast_before >= slow_before and fast_now < slow_now
+
+        if crossed_up and not self.holding():
+            return [
+                {
+                    "side": "buy",
+                    "usdt": s.ma_trade_usdt,
+                    "reason": f"MA cross: MA{s.ma_fast} crossed above MA{s.ma_slow}",
+                }
+            ]
+        if crossed_down and self.holding():
+            return [
+                {
+                    "side": "sell",
+                    "qty": self.store.get("ma_qty", 0.0),
+                    "reason": f"MA cross: MA{s.ma_fast} crossed below MA{s.ma_slow}",
+                }
+            ]
+        return []
+
+    def after(self, action: dict, outcome: str, fill: dict | None = None, now: float | None = None):
+        """Remember whether we now hold coins; retry the same candle if the order failed."""
+        if outcome == "filled" and fill:
+            if action["side"] == "buy":
+                self.store.set("ma_holding", True)
+                self.store.set("ma_qty", self.store.get("ma_qty", 0.0) + fill["qty"])
+            else:
+                left = max(0.0, self.store.get("ma_qty", 0.0) - fill["qty"])
+                # Tiny leftovers (below OKX's minimum size) count as sold.
+                self.store.set("ma_qty", left)
+                self.store.set("ma_holding", left * fill["price"] >= 1.0)
+        elif outcome == "failed":
+            self.store.set("ma_last_candle", None)  # check this candle again next time
+        elif outcome == "blocked" and action["side"] == "sell":
+            # Nothing left to sell (e.g. coins were sold by hand), so stop waiting to sell.
+            self.store.set("ma_holding", False)
+            self.store.set("ma_qty", 0.0)
+
+    def describe(self, price: float, now: float) -> dict:
+        """Facts for the dashboard: the two averages, the trend, and what happens next."""
+        s = self.settings
+        # Finished candles only, so the lines on the chart match what the signal uses.
+        candles = [c for c in (self.store.get("candles", []) or []) if c["closed"]]
+        closes = [c["close"] for c in candles]
+        fast, slow = sma(closes, s.ma_fast), sma(closes, s.ma_slow)
+        if fast is None or slow is None:
+            status = f"Collecting price history (needs {s.ma_slow + 1} finished candles)."
+        elif self.holding():
+            status = (f"Holding. Will SELL when MA{s.ma_fast} ({fast:,.2f}) crosses below "
+                      f"MA{s.ma_slow} ({slow:,.2f}).")
+        else:
+            status = (f"Waiting. Will BUY when MA{s.ma_fast} ({fast:,.2f}) crosses above "
+                      f"MA{s.ma_slow} ({slow:,.2f}).")
+        return {
+            "name": f"MA cross ({s.ma_fast}/{s.ma_slow}, {s.candle_bar} candles)",
+            "summary": f"Buys {s.ma_trade_usdt:g} {s.quote_coin} when the {s.ma_fast}-candle average "
+            f"crosses above the {s.ma_slow}-candle average; sells when it crosses back below. "
+            "Only finished candles count.",
+            "status": status,
+            "overlays": [
+                {"name": f"MA{s.ma_fast}", "color": "#f0b90b", "points": sma_line(candles, s.ma_fast)},
+                {"name": f"MA{s.ma_slow}", "color": "#3d8bfd", "points": sma_line(candles, s.ma_slow)},
+            ],
+        }
+
+
+# To add your own strategy later: write a class with plan / after / describe
+# (copy MaCrossStrategy as a starting point), add it here, and to VALID_STRATEGIES
+# in config.py. Then set STRATEGY=<its name> in .env.
+STRATEGIES = {"ma_cross": MaCrossStrategy, "dca": DcaStrategy, "grid": GridStrategy}
+
+
 def make_strategy(store, settings):
-    """Pick the strategy named in STRATEGY."""
-    return GridStrategy(store, settings) if settings.strategy == "grid" else DcaStrategy(store, settings)
+    """Create the strategy named in STRATEGY."""
+    return STRATEGIES[settings.strategy](store, settings)

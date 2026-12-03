@@ -145,6 +145,28 @@ class OkxClient:
             raise OkxError(f"OKX does not know the symbol {symbol}. Try BTC-USDT or ETH-USDT.")
         return {"price": float(data[0]["last"]), "ts": int(data[0]["ts"]) / 1000}
 
+    def candles(self, symbol: str, bar: str = "1H", limit: int = 300) -> list:
+        """Recent price candles, OLDEST first.
+
+        Each candle is a dictionary: time (start, seconds), open, high, low, close,
+        and closed (True once the candle's time period is over).
+        """
+        data = self._request(
+            "GET", "/api/v5/market/candles", {"instId": symbol, "bar": bar, "limit": str(limit)}
+        )
+        candles = [
+            {
+                "time": int(row[0]) // 1000,
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "closed": str(row[8]) == "1" if len(row) > 8 else True,
+            }
+            for row in data
+        ]
+        return sorted(candles, key=lambda c: c["time"])  # OKX sends newest first
+
     def instrument(self, symbol: str) -> dict:
         """Trading rules for `symbol`: smallest order size and size step."""
         if symbol not in self._instrument_cache:

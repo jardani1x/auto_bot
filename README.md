@@ -4,11 +4,12 @@ A simple crypto bot for **OKX** with a small web dashboard that shows every
 trade it makes. Works on Windows, Mac, Linux and Raspberry Pi. Nothing to
 install except Python.
 
-> **Honest expectations.** This bot does **not** predict prices. An earlier
-> version tested 158 price-prediction rules on 4 years of BTC/ETH data and none
-> beat OKX's fees. So this bot follows a fixed plan you choose and enforces
-> safety limits. Its value is discipline and automation. Your result will mostly
-> follow the coin's price: if BTC falls, you lose money.
+> **Honest expectations.** An earlier version tested 158 price-signal rules on
+> 4 years of BTC/ETH data and none beat OKX's fees. This bot starts with a
+> simple, well-known rule (a moving-average cross) so you can learn how a
+> signal bot behaves on paper, then change the strategy step by step. It
+> enforces safety limits on every order and always shows how it compares with
+> just buying and holding. Expect results to mostly follow the coin's price.
 
 ---
 
@@ -23,9 +24,12 @@ install except Python.
    - **Windows:** double-click `start.bat`
    - **Mac / Linux / Pi:** open a terminal in the folder and run `./start.sh`
 4. The first time, it asks a few questions. Just press **Enter** for each one to
-   accept the safe defaults: **paper mode** (pretend money, real OKX prices),
-   buying 10 USDT of BTC once a day.
-5. Your browser opens the dashboard at <http://localhost:8080>.
+   accept the safe defaults: **paper mode** (pretend money, real OKX prices)
+   running the basic **MA cross** signal bot on BTC with 1-hour candles.
+5. Your browser opens the dashboard at <http://localhost:8080>: a dark
+   candlestick chart with the two moving-average lines and a green **BUY** /
+   red **SELL** arrow on every candle where the bot traded, plus your account,
+   the strategy's next move, and a list of trades.
 
 In paper mode the dashboard also shows **"If you had just bought and held"**:
 what your starting money would be worth if you had simply bought the coin on
@@ -35,9 +39,32 @@ cost you money compared with doing nothing clever.
 Stop the bot with **Ctrl+C** in its window. Start it again any time; it
 remembers everything.
 
-## 2. The two strategies
+## 2. The strategies
 
-| | **DCA** (default) | **Grid** |
+Start with the basic signal bot, watch it on paper, then change one thing at a
+time. Switch with `start.bat setup` / `./start.sh setup` or `STRATEGY=` in `.env`.
+
+### MA cross (default): a basic signal bot
+
+The bot keeps two averages of the closing price: a **fast** one (last 20
+candles) and a **slow** one (last 50 candles). Both are drawn on the chart.
+
+- Fast crosses **above** slow: **buy** `MA_TRADE_USDT`.
+- Fast crosses **below** slow: **sell** what it bought.
+- Only **finished** candles count, so a signal can't flicker on and off inside
+  one candle. Each candle is checked once.
+- Signals that happened while the bot was switched off are not acted on later.
+
+Honest expectations: a crossover follows trends late. It catches part of big
+moves, but in sideways markets the lines cross back and forth and each round
+trip pays fees twice. On its own it usually does **not** beat holding, which
+is why the dashboard shows "If you had just bought and held" next to it.
+Settings to experiment with (one at a time): `MA_FAST`, `MA_SLOW`,
+`CANDLE_BAR` (5m, 15m, 30m, 1H, 4H, 1D).
+
+### DCA and grid
+
+| | **DCA** | **Grid** |
 |---|---|---|
 | What it does | Buys a fixed USDT amount every N hours. Never sells. | Draws price lines in a range. Buys a slice each time price falls to a line, sells it when price rises one line. |
 | Good when | You want to build a position slowly without timing the market. | Price moves up and down sideways inside your range. |
@@ -45,7 +72,8 @@ remembers everything.
 | Win rate | Not meaningful (it doesn't sell). | Looks high, because slices only sell at a profit. **That number hides the stuck slices**, so look at "Not yet sold: gain / loss" on the dashboard too. |
 | Fees | Tiny (one buy per period). | One buy + one sell per round trip. Setup refuses lines so close that fees would eat the profit. |
 
-Change strategy with `start.bat setup` / `./start.sh setup`.
+To add your own strategy later, see the note at the bottom of
+`autobot/strategies.py`: one class with `plan`, `after` and `describe`.
 
 ## 3. Safety (applies in every mode, including real money)
 
@@ -138,10 +166,12 @@ the bot after editing.
 
 ## 7. For developers
 
-- Python 3.9+, standard library only (no `pip install`).
+- Python 3.9+, standard library only (no `pip install`). The chart library
+  (TradingView Lightweight Charts 4.2.3, Apache 2.0) is included in
+  `autobot/static/`, so the dashboard works without a CDN.
 - `python -m unittest discover -s tests -t .` runs the tests (no internet needed).
 - Code map: `autobot/okx.py` (OKX API), `broker.py` (paper wallet / real orders),
-  `strategies.py` (DCA, grid), `safety.py` (limits), `bot.py` (main loop),
+  `strategies.py` (MA cross, DCA, grid), `safety.py` (limits), `bot.py` (main loop),
   `dashboard.py` + `dashboard.html` (web page), `store.py` (SQLite in `data/`),
   `config.py` (settings), `__main__.py` (commands and setup).
 - Each mode and coin pair has its own database file in `data/`, so pretend

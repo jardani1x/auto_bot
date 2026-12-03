@@ -18,7 +18,10 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 LIVE_CONFIRM_PHRASE = "I understand I can lose real money"
 
 VALID_MODES = ("paper", "demo", "live")
-VALID_STRATEGIES = ("dca", "grid")
+VALID_STRATEGIES = ("ma_cross", "dca", "grid")
+
+# Candle sizes OKX offers that the bot understands, and how many seconds each one is.
+BAR_SECONDS = {"5m": 300, "15m": 900, "30m": 1800, "1H": 3600, "4H": 14400, "1D": 86400}
 
 
 def read_env_file(path: Path) -> dict:
@@ -72,8 +75,16 @@ class Settings:
 
     mode: str = "paper"
     symbol: str = "BTC-USDT"
-    strategy: str = "dca"
+    strategy: str = "ma_cross"
     check_every_seconds: int = 60
+
+    # Candle size for the chart and for signal strategies (5m, 15m, 30m, 1H, 4H, 1D).
+    candle_bar: str = "1H"
+
+    # MA cross = buy when the fast average crosses above the slow one, sell when it crosses below.
+    ma_fast: int = 20
+    ma_slow: int = 50
+    ma_trade_usdt: float = 50.0
 
     # DCA = buy a fixed amount on a fixed schedule.
     dca_usdt: float = 10.0
@@ -165,6 +176,23 @@ class Settings:
                     "Raise the limit or buy less often."
                 )
 
+        if self.candle_bar not in BAR_SECONDS:
+            found.append(f"CANDLE_BAR must be one of {', '.join(BAR_SECONDS)} (you have '{self.candle_bar}').")
+
+        if self.strategy == "ma_cross":
+            if self.ma_fast < 2 or self.ma_slow > 250 or self.ma_fast >= self.ma_slow:
+                found.append(
+                    "MA_FAST must be at least 2 and smaller than MA_SLOW, and MA_SLOW at most 250 "
+                    f"(you have {self.ma_fast} and {self.ma_slow})."
+                )
+            if self.ma_trade_usdt <= 0:
+                found.append("MA_TRADE_USDT must be more than 0.")
+            elif self.ma_trade_usdt > self.max_order_usdt:
+                found.append(
+                    f"MA_TRADE_USDT ({self.ma_trade_usdt:g}) is bigger than MAX_ORDER_USDT "
+                    f"({self.max_order_usdt:g}), so every buy would be blocked."
+                )
+
         if self.strategy == "grid":
             if self.grid_low <= 0 or self.grid_high <= 0:
                 found.append("Grid needs GRID_LOW and GRID_HIGH. Run setup to get a suggested range.")
@@ -242,4 +270,7 @@ def load_settings(env_path: Path | None = None) -> Settings:
     settings.mode = settings.mode.lower()
     settings.strategy = settings.strategy.lower()
     settings.symbol = settings.symbol.upper()
+    # Accept "1h" / "4h" / "1d" as well as OKX's own "1H" / "4H" / "1D".
+    if settings.candle_bar[-1:] in ("h", "d"):
+        settings.candle_bar = settings.candle_bar.upper()
     return settings

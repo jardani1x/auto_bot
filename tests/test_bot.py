@@ -10,6 +10,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -17,12 +18,19 @@ from unittest import mock
 from autobot import config
 from autobot.bot import Bot
 from autobot.broker import OkxBroker, PaperBroker
-from autobot.config import LIVE_CONFIRM_PHRASE, Settings, load_settings, read_env_file, write_env_file
+from autobot.config import LIVE_CONFIRM_PHRASE, load_settings, read_env_file, write_env_file
+from autobot.config import Settings as RealSettings
 from autobot.dashboard import start_dashboard
 from autobot.okx import OkxClient, OkxError
 from autobot.safety import Safety
 from autobot.store import Store
 from autobot.strategies import DcaStrategy, GridStrategy
+
+def Settings(**values):  # noqa: N802 - stands in for the real class
+    """Settings for tests. Many tests check DCA bookkeeping, so DCA unless told otherwise."""
+    values.setdefault("strategy", "dca")
+    return RealSettings(**values)
+
 
 DAY = 86400.0
 T0 = 1_780_000_000.0  # a fixed "now" so tests always behave the same
@@ -35,6 +43,11 @@ class FakePrices:
         """Start at `price`."""
         self.price = price
         self.now = T0
+        self.candle_list = []
+
+    def candles(self, symbol, bar="1H", limit=300):
+        """Return whatever candles the test put in `candle_list`."""
+        return self.candle_list
 
     def ticker(self, symbol):
         """Return the current fake price, stamped with the fake time."""
@@ -70,9 +83,9 @@ class TempDirTest(unittest.TestCase):
 
 
 class ConfigTests(TempDirTest):
-    def test_defaults_are_valid_paper_dca(self):
-        s = Settings()
-        self.assertEqual(s.mode, "paper")
+    def test_defaults_are_valid_paper_ma_cross(self):
+        s = RealSettings()
+        self.assertEqual((s.mode, s.strategy), ("paper", "ma_cross"))
         self.assertEqual(s.problems(), [])
 
     def test_env_file_round_trip_keeps_comments(self):
@@ -175,6 +188,17 @@ class OkxClientTests(unittest.TestCase):
         self.assertEqual(seen["body"]["tgtCcy"], "quote_ccy")
         self.assertEqual(seen["body"]["sz"], "10")
         self.assertEqual(seen["body"]["tdMode"], "cash")
+
+    def test_candles_are_sorted_oldest_first_with_closed_flag(self):
+        def http(*a):
+            return json.dumps({"code": "0", "data": [
+                ["1700003600000", "2", "3", "1", "2.5", "0", "0", "0", "0"],
+                ["1700000000000", "1", "2", "0.5", "2", "0", "0", "0", "1"]]})
+
+        candles = OkxClient(http=http).candles("BTC-USDT", "1H")
+        self.assertEqual([c["time"] for c in candles], [1700000000, 1700003600])
+        self.assertEqual([c["closed"] for c in candles], [True, False])
+        self.assertEqual(candles[1]["close"], 2.5)
 
     def test_error_codes_get_plain_english_hint(self):
         def http(*a):
@@ -513,6 +537,78 @@ class GridTests(TempDirTest):
         self.assertEqual(self.store.recent_trades(), [])
 
 
+class MaCrossTests(TempDirTest):
+    """The basic signal bot: buy when the fast average crosses above the slow one."""
+
+    @staticmethod
+    def candles(closes):
+        """Hourly finished candles with these closing prices (the last one still open)."""
+        out = [{"time": int(T0) - 100 * 3600 + i * 3600, "open": c, "high": c, "low": c,
+                "close": c, "closed": True} for i, c in enumerate(closes)]
+        out.append({**out[-1], "time": out[-1]["time"] + 3600, "closed": False, "close": 1e9})
+        return out
+
+    def settings(self):
+        return Settings(strategy="ma_cross", ma_fast=2, ma_slow=4, ma_trade_usdt=20)
+
+    def test_buys_on_cross_up_once_then_sells_on_cross_down(self):
+        bot, prices = self.make_bot(self.settings(), 100.0)
+        # Falling then a jump: MA2 crosses above MA4 on the last finished candle.
+        prices.candle_list = self.candles([110, 108, 106, 104, 102, 100, 115])
+        bot.tick(T0)
+        bot.tick(T0 + 60)  # same candle again: no second buy
+        self.assertEqual([t["side"] for t in self.store.recent_trades()], ["buy"])
+        # A new candle that drops sharply: MA2 crosses below MA4 -> sell.
+        prices.candle_list = self.candles([110, 108, 106, 104, 102, 100, 115, 70])
+        prices.now = T0 + 3600
+        bot.tick(T0 + 3600)
+        sides = [t["side"] for t in reversed(self.store.recent_trades())]
+        self.assertEqual(sides, ["buy", "sell"])
+        self.assertFalse(self.store.get("ma_holding"))
+
+    def test_open_candle_is_ignored(self):
+        # The still-open candle has a huge close (1e9) in the helper; it must not trigger anything.
+        bot, prices = self.make_bot(self.settings(), 100.0)
+        prices.candle_list = self.candles([100, 100, 100, 100, 100, 100])
+        bot.tick(T0)
+        self.assertEqual(self.store.recent_trades(), [])
+
+    def test_no_sell_signal_without_holding(self):
+        bot, prices = self.make_bot(self.settings(), 100.0)
+        prices.candle_list = self.candles([90, 92, 94, 96, 98, 100, 80])
+        bot.tick(T0)
+        self.assertEqual(self.store.recent_trades(), [])
+
+    def test_failed_buy_is_retried_on_same_candle(self):
+        from autobot.strategies import MaCrossStrategy
+
+        s = self.settings()
+        strat = MaCrossStrategy(self.store, s)
+        candles = self.candles([110, 108, 106, 104, 102, 100, 115])
+        action = strat.plan(100, T0, candles)[0]
+        strat.after(action, "failed")
+        self.assertEqual(len(strat.plan(100, T0 + 60, candles)), 1)
+
+    def test_not_enough_history_does_nothing(self):
+        from autobot.strategies import MaCrossStrategy
+
+        strat = MaCrossStrategy(self.store, self.settings())
+        self.assertEqual(strat.plan(100, T0, self.candles([1, 2])), [])
+        self.assertEqual(strat.plan(100, T0, None), [])
+
+    def test_moving_average_line_matches_simple_average(self):
+        from autobot.strategies import sma, sma_line
+
+        candles = self.candles([1, 2, 3, 4, 5])[:-1]
+        line = sma_line(candles, 3)
+        self.assertEqual([p["value"] for p in line], [2.0, 3.0, 4.0])
+        self.assertEqual(sma([1, 2, 3, 4, 5], 3), 4.0)
+
+    def test_bad_lengths_are_refused(self):
+        self.assertTrue(Settings(strategy="ma_cross", ma_fast=50, ma_slow=20).problems())
+        self.assertTrue(Settings(candle_bar="2H").problems())
+
+
 # ------------------------------------------------------------------------ bot
 
 
@@ -574,6 +670,13 @@ class DashboardTests(TempDirTest):
             self.assertNotIn(b"SECRET", body)
             page = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read()
             self.assertIn(b"auto_bot", page)
+            lib = urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/static/lightweight-charts-4.2.3.js", timeout=5).read()
+            self.assertIn(b"createChart", lib)
+            # Only the listed static files are served; nothing else in the folder.
+            with self.assertRaises(urllib.error.HTTPError):
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/static/../dashboard.py", timeout=5)
+            self.assertIn("candles", data)
         finally:
             server.shutdown()
             server.server_close()
@@ -600,7 +703,7 @@ class MainTests(TempDirTest):
     def test_example_env_is_valid_and_has_every_setting(self):
         example = config.PROJECT_DIR / ".env.example"
         names = set(read_env_file(example))
-        expected = {k.upper() for k in Settings.__dataclass_fields__}
+        expected = {k.upper() for k in RealSettings.__dataclass_fields__}
         self.assertEqual(names, expected)
         self.assertEqual(load_settings(example).problems(), [])
 

@@ -104,12 +104,28 @@ def run_setup() -> int:
     mode = ask("Mode", current.mode, ("paper", "demo", "live"))
     symbol = ask("Coin pair to trade (e.g. BTC-USDT, ETH-USDT)", current.symbol).upper()
 
-    print("\nStrategy:\n  dca  = buy a fixed amount on a schedule, never sells (simplest)\n"
-          "  grid = buy a slice when price drops to a line, sell it one line higher\n")
-    strategy = ask("Strategy", current.strategy, ("dca", "grid"))
+    print("\nStrategy:\n"
+          "  ma_cross = basic signal bot: buy when the fast average crosses above the slow one,\n"
+          "             sell when it crosses back below (the chart shows both lines)\n"
+          "  dca      = buy a fixed amount on a schedule, never sells (simplest)\n"
+          "  grid     = buy a slice when price drops to a line, sell it one line higher\n")
+    strategy = ask("Strategy", current.strategy, ("ma_cross", "dca", "grid"))
     updates = {"MODE": mode, "SYMBOL": symbol, "STRATEGY": strategy}
 
-    if strategy == "dca":
+    if strategy == "ma_cross":
+        bar = ask("Candle size (5m, 15m, 30m, 1H, 4H, 1D)", current.candle_bar)
+        bar = bar.upper() if bar[-1:] in ("h", "d") else bar
+        while True:
+            fast = int(ask_number("Fast average length (candles)", current.ma_fast))
+            slow = int(ask_number("Slow average length (candles, at most 250)", current.ma_slow))
+            if 2 <= fast < slow <= 250:
+                break
+            print("  The fast length must be at least 2 and smaller than the slow one (max 250).")
+        amount = ask_number("USDT to spend on each buy signal", current.ma_trade_usdt)
+        updates.update({"CANDLE_BAR": bar, "MA_FAST": str(fast), "MA_SLOW": str(slow),
+                        "MA_TRADE_USDT": f"{amount:g}"})
+        order_size = amount
+    elif strategy == "dca":
         amount = ask_number("USDT to spend each time", current.dca_usdt)
         hours = ask_number("Hours between buys (24 = daily, 168 = weekly)", current.dca_every_hours)
         updates.update({"DCA_USDT": f"{amount:g}", "DCA_EVERY_HOURS": f"{hours:g}"})

@@ -15,7 +15,12 @@ from pathlib import Path
 from .store import Store
 from .strategies import make_strategy
 
+from .config import BAR_SECONDS
+
 PAGE = Path(__file__).resolve().parent / "dashboard.html"
+# Files the page may load from the `static` folder (nothing else is served).
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_FILES = {"lightweight-charts-4.2.3.js": "text/javascript; charset=utf-8"}
 
 
 def build_status(settings, db_path: Path, stop_file: Path) -> dict:
@@ -62,6 +67,9 @@ def build_status(settings, db_path: Path, stop_file: Path) -> dict:
                 else None
             ),
             "strategy": make_strategy(store, settings).describe(price, now),
+            "candle_bar": settings.candle_bar,
+            "bar_seconds": BAR_SECONDS.get(settings.candle_bar, 3600),
+            "candles": store.get("candles", []) or [],
             "limits": {
                 "max_order": settings.max_order_usdt,
                 "max_daily": settings.max_daily_spend_usdt,
@@ -96,6 +104,9 @@ def make_handler(settings, db_path: Path, stop_file: Path):
             path = self.path.split("?", 1)[0]
             if path in ("/", "/index.html"):
                 self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            elif path.startswith("/static/") and path[len("/static/"):] in STATIC_FILES:
+                name = path[len("/static/"):]
+                self._send(200, (STATIC_DIR / name).read_bytes(), STATIC_FILES[name])
             elif path == "/api/status":
                 try:
                     data = build_status(settings, db_path, stop_file)

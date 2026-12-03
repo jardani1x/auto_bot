@@ -70,7 +70,8 @@ class Bot:
             self.store.log(f"Not trading this check: {problem}", "warn")
             return
 
-        for action in self.strategy.plan(price, now):
+        candles = self._fetch_candles()
+        for action in self.strategy.plan(price, now, candles):
             self._do(action, price, now)
 
         try:
@@ -78,6 +79,22 @@ class Bot:
             self.store.add_snapshot(now, price, balances["usdt"], balances["coin"])
         except OkxError as exc:
             self.store.log(f"Could not read balances: {exc}", "warn")
+
+    def _fetch_candles(self) -> list:
+        """Download recent candles (for the chart and signal strategies) and save them.
+
+        If the download fails, the last saved candles are used instead.
+        """
+        s = self.settings
+        try:
+            candles = self.prices.candles(s.symbol, s.candle_bar)
+        except OkxError as exc:
+            self.store.log(f"Could not get candles: {exc}", "warn")
+            return []  # signal strategies skip this check rather than act on old data
+        except AttributeError:
+            return []  # a price source without candles (only happens in tests)
+        self.store.set("candles", candles)
+        return candles
 
     def _do(self, action: dict, price: float, now: float) -> None:
         """Check one action against the safety rules, then carry it out and record it."""
