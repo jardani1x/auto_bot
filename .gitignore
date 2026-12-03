@@ -1,0 +1,25 @@
+# Your settings and API keys: NEVER commit these.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*secret*.txt
+*seed*.txt
+*mnemonic*.txt
+*private*key*.txt
+*private*key*.json
+keystore/
+
+# The bot's databases (your trade history).
+data/
+
+# Emergency stop file.
+STOP
+
+# Python clutter.
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/

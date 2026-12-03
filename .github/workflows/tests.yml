@@ -1,0 +1,25 @@
+name: tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.13"]
+        # 3.9 is also supported (tested locally); newer runner images no longer ship it.
+        include:
+          - os: windows-latest
+            python: "3.9"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run tests (standard library only, nothing to install)
+        run: python -m unittest discover -s tests -t . -v
+      - name: Byte-compile every file
+        run: python -m compileall -q autobot tests
