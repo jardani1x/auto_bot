@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#131722">
+  <!-- Security: only run scripts from this folder, and only talk to the
+       servers listed in connect-src (price feeds and the two Base RPCs). -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://sepolia.base.org https://mainnet.base.org https://api.exchange.coinbase.com https://www.okx.com; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>Pocket Swap</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">Pocket Swap <span class="muted small">ETH ⇄ USDC on Uniswap</span></div>
+    <button id="connectBtn" class="btn small-btn" type="button">Connect</button>
+  </header>
+
+  <!-- Shown when the page is not open inside a wallet (e.g. Safari / Chrome on a phone). -->
+  <div id="noWallet" class="banner info" hidden>
+    No wallet found in this browser. On a phone, open this page inside the MetaMask app:
+    <a id="deepLink" class="btn small-btn" href="#">Open in MetaMask</a>
+  </div>
+
+  <div id="realBanner" class="banner danger" hidden>
+    REAL MONEY network. Trades cannot be undone. Single trades are capped at
+    <b id="capText">-</b> (change in config.js).
+  </div>
+  <div id="testBanner" class="banner info" hidden>
+    TEST network: the coins are free and worth nothing, and test pool prices
+    are often far from real prices. <span id="faucetLinks"></span>
+  </div>
+
+  <main>
+    <section class="card">
+      <div class="row between">
+        <label class="muted small" for="networkSel">Network</label>
+        <select id="networkSel"></select>
+      </div>
+      <div class="row between small">
+        <span class="muted">Wallet</span><span id="walletText">not connected</span>
+      </div>
+      <div class="row between small">
+        <span class="muted">Balances</span><span id="balText">-</span>
+      </div>
+      <div id="contractCheck" class="small muted">Checking contracts…</div>
+    </section>
+
+    <section class="card">
+      <div class="row between">
+        <div class="seg" role="tablist">
+          <button id="sideBuy" class="seg-btn" type="button" role="tab">Buy ETH</button>
+          <button id="sideSell" class="seg-btn" type="button" role="tab">Sell ETH</button>
+        </div>
+        <span id="poolPrice" class="small muted">-</span>
+      </div>
+
+      <label class="muted small" for="amountIn">You pay</label>
+      <div class="amount-row">
+        <input id="amountIn" inputmode="decimal" autocomplete="off" placeholder="0.0" aria-label="Amount to pay">
+        <span id="payToken" class="token">USDC</span>
+        <button id="maxBtn" class="btn small-btn ghost" type="button">Max</button>
+      </div>
+
+      <div class="quote">
+        <div class="row between"><span class="muted">You get (about)</span><b id="outText">-</b></div>
+        <div class="row between small"><span class="muted">At least (after slippage)</span><span id="minText">-</span></div>
+        <div class="row between small"><span class="muted">Price impact</span><span id="impactText">-</span></div>
+        <div class="row between small"><span class="muted">Pool fee</span><span id="feeText">-</span></div>
+        <div class="row between small"><span class="muted">Network fee (estimate)</span><span id="gasText">-</span></div>
+        <div class="row between small">
+          <span class="muted">Slippage limit</span>
+          <span id="slipBtns" class="seg tiny"></span>
+        </div>
+      </div>
+
+      <label id="realConfirmRow" class="confirm small" hidden>
+        <input id="realConfirm" type="checkbox">
+        I understand this uses real money, prices move, and a confirmed trade cannot be reversed.
+      </label>
+
+      <button id="actionBtn" class="btn primary wide" type="button" disabled>Connect MetaMask</button>
+      <div id="msg" class="msg small" role="status" aria-live="polite"></div>
+    </section>
+
+    <section class="card chart-card">
+      <div class="row between">
+        <span class="small muted">ETH price, reference feed: <b id="chartSource">-</b></span>
+        <span class="seg tiny" id="tfBtns"></span>
+      </div>
+      <div id="chart" class="chart"></div>
+      <div class="small muted">The chart is the wider market price. Your trade price comes from the Uniswap pool quote above.</div>
+    </section>
+
+    <section class="card">
+      <div class="row between"><b>Your trades from this phone</b><button id="clearHist" class="btn small-btn ghost" type="button">Clear</button></div>
+      <ul id="history" class="history small"></ul>
+      <div class="small muted">Kept only in this browser. Your full history is on the block explorer.</div>
+    </section>
+  </main>
+
+  <footer class="small muted">
+    The app never sees your keys. MetaMask shows every transaction before you sign it: check the amounts there.
+  </footer>
+
+  <script src="vendor/ethers-6.13.5.umd.min.js"></script>
+  <script src="vendor/lightweight-charts-4.2.3.js"></script>
+  <script src="config.js"></script>
+  <script src="swap.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,34 @@
+# Runs the Pocket Swap web app tests on every push and pull request.
+name: webapp tests
+on:
+  push:
+    paths: ["webapp/**", ".github/workflows/webapp-tests.yml"]
+  pull_request:
+    paths: ["webapp/**", ".github/workflows/webapp-tests.yml"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: webapp/tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm install --no-audit --no-fund
+      - name: Unit tests
+        run: npm test
+      - run: npx playwright install --with-deps chromium
+      - name: Start a private test chain
+        run: |
+          npx hardhat node --port 8545 > chain.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf -X POST -H 'content-type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}' http://127.0.0.1:8545 && break; sleep 1; done
+      - name: End-to-end tests (real Uniswap contracts, real page)
+        run: npm run e2e
